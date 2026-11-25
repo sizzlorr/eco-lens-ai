@@ -29,3 +29,7 @@ frontend/.vite/
 
 # Logs
 *.log
+
+# Docs
+doc/pdf-storage
+doc/inner-documentation

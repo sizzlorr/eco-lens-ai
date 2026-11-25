@@ -61,13 +61,20 @@ When seeded with `python -m app.db.seed` (defaults from `.env.example`, unless o
 
 ## Ingesting & Embedding New PER PDFs
 
+### Source Documents (Apple PER PDFs)
+PDF binaries are not committed to Git (`doc/pdf-storage/` is gitignored). To inspect the indexed source reports or download them locally for ingestion, use Apple's official Product Environmental Reports:
+- [iPhone 17 (Sept 2025)](https://www.apple.com/environment/pdf/products/iphone/iPhone_17_PER_Sept2025.pdf)
+- [iPhone Air (Sept 2025)](https://www.apple.com/environment/pdf/products/iphone/iPhone_Air_PER_Sept2025.pdf)
+- [iPhone 18 Pro & iPhone 18 Pro Max (Sept 2026)](https://www.apple.com/environment/pdf/products/iphone/iPhone_18_Pro_and_iPhone_18_Pro_Max_PER_Sept2026.pdf)
+- [iPhone Duo (Sept 2026)](https://www.apple.com/environment/pdf/products/iphone/iPhone_Duo_PER_Sept2026.pdf)
+
 ### Option 1: Batch CLI (local PDF files)
-Place new Apple PER PDFs in `doc/pdf-storege/` and run:
+Place Apple PER PDFs in `doc/pdf-storage/` and run:
 ```bash
 cd backend
-PDF_STORAGE_DIR=doc/pdf-storege uv run python -m app.ingestion.cli
+uv run python -m app.ingestion.cli
 ```
-- The default `PDF_STORAGE_DIR` in `app/core/config.py` is `doc/pdf-storage`; pass `PDF_STORAGE_DIR=doc/pdf-storege` (or set it in `.env`) to target `doc/pdf-storege/`.
+- `PDF_STORAGE_DIR` in `app/core/config.py` defaults to `doc/pdf-storage` (override via `.env` or environment variable if needed).
 - Existing indexed PDFs are automatically skipped via SHA-256 deduplication (`documents.file_sha256`).
 - Each new PDF passes the security gate (`%PDF-`, ≤15 MB, ≤20 pages, no encryption or `/JavaScript`/`/Launch` actions), two-track extraction (`PyMuPDF4LLM` + Gemini structured output), and `gemini-embedding-001` (`768`-dim L2-normalized) indexing into `document_chunks` and `product_lca_metrics`.
 
