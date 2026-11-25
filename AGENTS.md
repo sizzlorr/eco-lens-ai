@@ -1,6 +1,7 @@
 # AGENTS.md — EcoLensAI (Apple PER Sustainability & LCA Copilot)
 
 Canonical specification: `doc/TECH_SPEC.md` (note: directory is `doc/`, not `docs/`). Keep all implementation aligned with it. Section 8 (Eco-Equivalency Visualizer) is post-MVP unless requested.
+- Record notable runtime, build, and integration errors (problem, root cause, fix) in `doc/TROUBLESHOOTING.md`.
 
 ## 1. Architecture & Monorepo Layout
 - Layout: `backend/` (FastAPI + LangGraph), `frontend/` (React + TypeScript SPA), `proxy/` (Nginx/Caddy), `scripts/` (`portfolio-app.sh`), `docker-compose.yml`.

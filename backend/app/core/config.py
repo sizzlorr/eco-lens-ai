@@ -83,11 +83,14 @@ class Settings(BaseSettings):
 
     # Cloud LLMs & Embeddings
     gemini_api_key: str = ""
-    gemini_model: str = "gemini-2.5-flash"
+    gemini_model: str = "gemini-3.6-flash"
+    gemini_fallback_models: list[str] = Field(
+        default_factory=lambda: ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
+    )
     gemini_embedding_model: str = "gemini-embedding-001"
     gemini_embedding_dim: int = 768
     openrouter_api_key: str = ""
-    openrouter_model: str = "google/gemini-2.5-flash"
+    openrouter_model: str = "google/gemini-3.8-flash"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 
     # Guardrails, Timeouts & Rate Limits

@@ -2,7 +2,7 @@
 
 - **Canonical Spec:** [`doc/TECH_SPEC.md`](./TECH_SPEC.md) (Section 8 Eco-Equivalency Visualizer is deferred as post-MVP unless explicitly requested)
 - **Project Rules:** [`AGENTS.md`](../AGENTS.md)
-- **Target Architecture:** Stateless Raspberry Pi (`linux/arm64`, `< 600 MB` total RAM) + NeonDB (`dev` & `prod` branches) + Cloud LLMs/Embeddings (`gemini-2.5-flash`, `gemini-embedding-001`, OpenRouter fallback)
+- **Target Architecture:** Stateless Raspberry Pi (`linux/arm64`, `< 600 MB` total RAM) + NeonDB (`dev` & `prod` branches) + Cloud LLMs/Embeddings (`gemini-3.8-flash`, `gemini-embedding-001`, OpenRouter fallback)
 
 ---
 
@@ -83,7 +83,7 @@ Implement stateless JWT + `HttpOnly` refresh-cookie auth, deterministic FastAPI 
   1. **Security & Validation Gate:** Verify `%PDF-` magic bytes, `<= 15 MB` file size, `pikepdf`/`PyMuPDF` inspection rejecting encrypted PDFs, `/JavaScript`/`/JS`/`/Launch` actions, and `> 20` pages; deduplicate via `documents.file_sha256`.
   2. **Two-Track Precision Extraction:**
      - **Track A:** `PyMuPDF4LLM` (`page_chunks=True`, `write_images=False`) for deterministic page/endnote anchoring.
-     - **Track B:** Single `gemini-2.5-flash` native-PDF Pydantic structured-output pass extracting normalized `product_lca_metrics` SQL rows and clean page-anchored Markdown sections, cross-checked against Track A.
+     - **Track B:** Single `gemini-3.8-flash` native-PDF Pydantic structured-output pass extracting normalized `product_lca_metrics` SQL rows and clean page-anchored Markdown sections, cross-checked against Track A.
   3. **Semantic & Atomic Chunking + Embeddings:**
      - Narrative sections: `300–500` token chunks with `10–15%` overlap.
      - Atomic `0`-overlap chunks (`chunk_type`): Markdown tables, multi-column material callout grids, and numbered endnotes (`1`–`8`).
@@ -125,7 +125,7 @@ Build the stateful 7-node LangGraph workflow, Hybrid RRF retrieval, SSRF-gated M
   4. `execute_tools` (`ToolNode`): Connects via `langchain[mcp]` / `MCPAdapter` to pinned, image-preinstalled `mcp-server-fetch` and approved public carbon-intensity REST APIs.
      - Wrapped in a strict **SSRF Policy Gate**: HTTPS-only allowlist (`apple.com/environment/*` + approved carbon APIs), post-DNS resolution check blocking RFC1918/loopback/link-local IPs, blind HTTP redirects disabled, `10s` timeout, untrusted-data delimiters, `audit_logs` entry on policy denial, graceful degradation to RAG-only if unreachable.
   5. `build_chart_spec`: Conditional node transforming `product_lca_metrics` rows into a Pydantic-validated Recharts JSON spec (`chart_type`, `title`, `unit`, `labels`, `datasets`).
-  6. `generate_response`: Sliding window (last 6 messages verbatim + `running_summary`) enforcing strict token caps (History `<= 2,500`, RAG `<= 3,500`, Tools `<= 1,500`, Output `<= 2,000`), streaming `gemini-2.5-flash` with automatic OpenRouter fallback on 429/5xx (`30s` timeout) and grounded `[1]`, `[2]` inline citation markers.
+  6. `generate_response`: Sliding window (last 6 messages verbatim + `running_summary`) enforcing strict token caps (History `<= 2,500`, RAG `<= 3,500`, Tools `<= 1,500`, Output `<= 2,000`), streaming `gemini-3.8-flash` with automatic OpenRouter fallback on 429/5xx (`30s` timeout) and grounded `[1]`, `[2]` inline citation markers.
   7. `validate_and_finalize`: Aligns inline `[n]` markers to retrieved source metadata (stripping invalid markers), updates `running_summary` (~200–300 tokens once >8–10 messages / ~2,500 tokens) and `active_entities`, computes token breakdown for `context_usage`.
 - **Chat & SSE API (`app/api/v1/chat.py`):**
   - `POST /api/v1/chat/stream` (`15 req/min`, per-user concurrent SSE cap, `text/event-stream`, `X-Accel-Buffering: no`, `Cache-Control: no-cache`) using `graph.astream(..., stream_mode=["updates", "custom", "messages"])` to emit: `node_started`, `node_completed`, `state_diff`, `token`, `tool_called`, `tool_result`, `citations`, `chart_spec`, `context_usage`, `done`, and mid-stream `error`.
