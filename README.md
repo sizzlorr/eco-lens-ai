@@ -20,7 +20,7 @@ EcoLensAI is a stateful AI sustainability copilot built on official **Apple Prod
 cp .env.example .env
 chmod 600 .env
 ```
-Populate `.env` with your NeonDB (`DATABASE_URL`, `DATABASE_URL_DIRECT`), `JWT_SECRET_KEY`, `IP_HASH_SALT`, `GEMINI_API_KEY`, and `OPENROUTER_API_KEY`.
+Populate `.env` with your NeonDB (`DATABASE_URL`, `DATABASE_URL_DIRECT`), `JWT_SECRET_KEY`, `IP_HASH_SALT`, `GEMINI_API_KEY`, and `OPENROUTER_API_KEY`. For local HTTP development (`http://localhost:5173` or `http://localhost:8080`), set `COOKIE_SECURE=false` so browser refresh cookies work without TLS.
 
 ### 2. Backend (`uv`, Python 3.12+)
 ```bash
@@ -35,10 +35,47 @@ uv run uvicorn app.main:app --reload --port 8000
 ### 3. Frontend (Node `v22.22.3` via `frontend/.nvmrc`)
 ```bash
 cd frontend
+nvm use
 npm ci
 npm run dev
 ```
-Open `http://localhost:5173`.
+Open `http://localhost:5173` (Vite automatically proxies `/api` requests to `http://localhost:8000`).
+
+### 4. Local Docker Dev Mode (Optional)
+To test the Nginx proxy + FastAPI container stack locally:
+```bash
+./scripts/portfolio-app.sh dev-up   # or: make dev-up
+./scripts/portfolio-app.sh dev-down # or: make dev-down
+```
+Open `http://localhost:8080`. If a local `uvicorn` process is already listening on port `8000`, either stop it first or override the backend host port:
+```bash
+BACKEND_HOST_PORT=18000 docker compose --profile dev up -d --build
+```
+
+### Default Dev Seed Accounts
+When seeded with `python -m app.db.seed` (defaults from `.env.example`, unless overridden in `.env`):
+- **Admin:** `admin@local.dev` / `AdminDevPassword123!`
+- **User:** `user@local.dev` / `UserDevPassword123!`
+
+---
+
+## Ingesting & Embedding New PER PDFs
+
+### Option 1: Batch CLI (local PDF files)
+Place new Apple PER PDFs in `doc/pdf-storege/` and run:
+```bash
+cd backend
+PDF_STORAGE_DIR=doc/pdf-storege uv run python -m app.ingestion.cli
+```
+- The default `PDF_STORAGE_DIR` in `app/core/config.py` is `doc/pdf-storage`; pass `PDF_STORAGE_DIR=doc/pdf-storege` (or set it in `.env`) to target `doc/pdf-storege/`.
+- Existing indexed PDFs are automatically skipped via SHA-256 deduplication (`documents.file_sha256`).
+- Each new PDF passes the security gate (`%PDF-`, ≤15 MB, ≤20 pages, no encryption or `/JavaScript`/`/Launch` actions), two-track extraction (`PyMuPDF4LLM` + Gemini structured output), and `gemini-embedding-001` (`768`-dim L2-normalized) indexing into `document_chunks` and `product_lca_metrics`.
+
+### Option 2: Admin UI Upload
+1. Sign in as an **admin** user and open the **Admin** console.
+2. Drag and drop the PDF into the uploader (`POST /api/v1/admin/documents`), optionally providing the official `https://...` `source_url`, `model_name`, or `release_year`.
+
+> **Production Note:** Ingestion writes to whichever NeonDB branch `.env` points to—run the CLI or Admin upload against your NeonDB `prod` branch before starting a Raspberry Pi demo.
 
 ---
 

@@ -1,6 +1,8 @@
 import { useEffect } from "react";
 import { BookOpen, ExternalLink, X } from "lucide-react";
 import type { CitationItem } from "../types/schemas";
+import { SafeMarkdown } from "./SafeMarkdown";
+import { prettifySourceSnippet } from "./textCleanup";
 
 interface SourcesDrawerProps {
   isOpen: boolean;
@@ -99,9 +101,9 @@ export function SourcesDrawer({
                     {cit.section_title ? ` — ${cit.section_title}` : ""}
                   </p>
 
-                  <blockquote className="mt-2 rounded-xl bg-slate-50/90 p-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
-                    “{cit.snippet}”
-                  </blockquote>
+                  <div className="mt-2 rounded-xl border border-slate-200/70 bg-slate-50/90 p-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                    <SafeMarkdown content={prettifySourceSnippet(cit.snippet)} compact />
+                  </div>
 
                   {safeHref && (
                     <a

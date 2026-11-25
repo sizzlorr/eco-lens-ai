@@ -20,7 +20,6 @@ import {
   BarChart3,
   CheckCircle2,
   Compass,
-  Crosshair,
   Database,
   FileCheck2,
   GitBranch,
@@ -29,6 +28,7 @@ import {
   Wrench,
 } from "lucide-react";
 import {
+  computeFullGraphViewport,
   formatNodeLatency,
   GRAPH_NODE_META,
   type GraphNodeStatus,
@@ -248,10 +248,10 @@ interface LiveGraphCanvasProps {
 }
 
 function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps) {
-  const { setCenter, fitView } = useReactFlow();
+  const { setViewport } = useReactFlow();
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [selectedNodeId, setSelectedNodeId] = useState<LangGraphNodeId>("classify_intent");
-  const [autoFollow, setAutoFollow] = useState(true);
-  const lastCenteredNode = useRef<LangGraphNodeId | null>(null);
+  const [autoFit, setAutoFit] = useState(true);
 
   const inspectedNodeId = snapshot.activeNodeId ?? selectedNodeId;
   const inspectedState = snapshot.nodes[inspectedNodeId];
@@ -357,43 +357,55 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
     ];
   }, [snapshot, prefersReducedMotion]);
 
-  // Smoothly pan camera toward the active node as SSE events stream (unless user took manual control).
+  const fitAllNodes = useCallback(
+    (durationMs: number) => {
+      const rect = containerRef.current?.getBoundingClientRect();
+      const width = rect && rect.width > 0 ? rect.width : typeof window !== "undefined" ? window.innerWidth : 1280;
+      const height =
+        rect && rect.height > 0 ? rect.height : typeof window !== "undefined" ? window.innerHeight : 800;
+      const vp = computeFullGraphViewport(width, height, chatCollapsed);
+      void setViewport(vp, { duration: prefersReducedMotion ? 0 : durationMs });
+    },
+    [chatCollapsed, setViewport, prefersReducedMotion]
+  );
+
+  // Keep all 7 nodes framed within the unobstructed canvas whenever layout or window size changes.
   useEffect(() => {
-    const active = snapshot.activeNodeId;
-    if (!active || !autoFollow || active === lastCenteredNode.current) {
+    if (!autoFit) {
       return;
     }
-    lastCenteredNode.current = active;
-    const meta = GRAPH_NODE_META[active];
-    // Shift camera center slightly left when desktop chat panel occupies the left ~46%.
-    const desktopOffset =
-      !chatCollapsed && typeof window !== "undefined" && window.innerWidth >= 1024 ? -180 : 0;
-    setCenter(meta.x + 128 + desktopOffset, meta.y + 44, {
-      zoom: 0.95,
-      duration: prefersReducedMotion ? 0 : 420,
-    });
-  }, [snapshot.activeNodeId, autoFollow, chatCollapsed, setCenter, prefersReducedMotion]);
+    fitAllNodes(350);
+  }, [autoFit, fitAllNodes]);
 
-  const handleRecenter = useCallback(() => {
-    setAutoFollow(true);
-    fitView({
-      padding: chatCollapsed ? 0.18 : 0.25,
-      duration: prefersReducedMotion ? 0 : 350,
-    });
-  }, [fitView, chatCollapsed, prefersReducedMotion]);
+  useEffect(() => {
+    if (!autoFit || typeof window === "undefined") {
+      return;
+    }
+    const onResize = () => fitAllNodes(0);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [autoFit, fitAllNodes]);
+
+  const handleFitView = useCallback(() => {
+    setAutoFit(true);
+    fitAllNodes(350);
+  }, [fitAllNodes]);
 
   return (
-    <div className="relative h-full w-full" data-testid="live-graph-canvas">
+    <div ref={containerRef} className="relative h-full w-full" data-testid="live-graph-canvas">
       <ReactFlow
         nodes={nodes}
         edges={edges}
         nodeTypes={NODE_TYPES}
         edgeTypes={EDGE_TYPES}
+        onInit={() => fitAllNodes(0)}
         onNodeClick={(_evt, node) => setSelectedNodeId(node.id as LangGraphNodeId)}
-        onMoveStart={() => setAutoFollow(false)}
-        fitView
-        fitViewOptions={{ padding: 0.22 }}
-        minZoom={0.55}
+        onMoveStart={(evt) => {
+          if (evt) {
+            setAutoFit(false);
+          }
+        }}
+        minZoom={0.4}
         maxZoom={1.5}
         proOptions={{ hideAttribution: true }}
       >
@@ -401,23 +413,10 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
         <Controls
           position="top-right"
           showInteractive={false}
+          onFitView={handleFitView}
           className="!top-20 !right-4 !rounded-2xl !border !border-white/70 !bg-white/75 !shadow-md !backdrop-blur-md"
         />
       </ReactFlow>
-
-      {/* Top-right floating Re-center & Status pill */}
-      <div className="pointer-events-none fixed right-16 top-20 z-10 flex items-center gap-2">
-        {!autoFollow && (
-          <button
-            type="button"
-            onClick={handleRecenter}
-            className="glass-pill pointer-events-auto flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:bg-white"
-          >
-            <Crosshair className="h-3.5 w-3.5 text-[var(--accent-active)]" strokeWidth={1.6} />
-            Auto-follow
-          </button>
-        )}
-      </div>
 
       {/* Bottom-right floating Node State-Diff Inspector */}
       <aside

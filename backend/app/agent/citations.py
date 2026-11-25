@@ -6,6 +6,18 @@ from typing import Any
 from app.agent.schemas import CitationItem
 
 _CITATION_MARKER_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
+_TRAILING_INCOMPLETE_TAG_RE = re.compile(r"<[^>]*$")
+
+
+def _truncate_snippet(content: str, max_chars: int = 380) -> str:
+    """Truncate a chunk snippet cleanly on a word boundary without leaving partial tags."""
+    if len(content) <= max_chars:
+        return content
+    head = _TRAILING_INCOMPLETE_TAG_RE.sub("", content[:max_chars]).rstrip()
+    last_space = head.rfind(" ")
+    if last_space >= max_chars // 2:
+        head = head[:last_space].rstrip()
+    return f"{head}..."
 
 
 def build_numbered_source_context(
@@ -18,9 +30,7 @@ def build_numbered_source_context(
 
     for idx, chunk in enumerate(chunks, start=1):
         content = str(chunk.get("content", "")).strip()
-        snippet = content[:320].strip()
-        if len(content) > 320:
-            snippet += "..."
+        snippet = _truncate_snippet(content)
 
         citation = CitationItem(
             index=idx,

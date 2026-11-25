@@ -18,7 +18,12 @@ from app.agent.graph import AgentDependencies, build_agent_graph
 from app.agent.guardrails import validate_chat_input
 from app.agent.llm import AgentLLMClient, CloudAgentLLMClient
 from app.agent.retrieval import NeonHybridRetriever, Retriever
-from app.agent.schemas import ChatMessageView, ChatStreamRequest, SessionResponse
+from app.agent.schemas import (
+    ChatMessageView,
+    ChatStreamRequest,
+    ContextUsage,
+    SessionResponse,
+)
 from app.agent.state import build_turn_input
 from app.agent.tools import ExternalToolRunner, PolicyGatedToolRunner
 from app.auth.dependencies import get_current_user
@@ -119,16 +124,23 @@ async def _resolve_or_create_session(
 
 async def _load_checkpoint_session_state(
     checkpointer: BaseCheckpointSaver[Any], thread_id: UUID
-) -> tuple[list[ChatMessageView], str, dict[str, Any]]:
+) -> tuple[list[ChatMessageView], str, dict[str, Any], ContextUsage | None]:
     tup = await checkpointer.aget_tuple({"configurable": {"thread_id": str(thread_id)}})
     if tup is None:
-        return [], "", {}
+        return [], "", {}, None
     channel_values = (tup.checkpoint or {}).get("channel_values") or {}
     raw_messages = channel_values.get("messages") or []
     messages = [ChatMessageView.model_validate(m) for m in raw_messages]
     running_summary = str(channel_values.get("running_summary") or "")
     active_entities = dict(channel_values.get("active_entities") or {})
-    return messages, running_summary, active_entities
+    raw_usage = channel_values.get("context_usage")
+    context_usage: ContextUsage | None = None
+    if isinstance(raw_usage, dict) and raw_usage:
+        try:
+            context_usage = ContextUsage.model_validate(raw_usage)
+        except Exception:
+            context_usage = None
+    return messages, running_summary, active_entities, context_usage
 
 
 @router.get("/session", response_model=SessionResponse)
@@ -148,7 +160,7 @@ async def get_active_session(
         ip_address=get_client_ip(request),
         settings=settings,
     )
-    messages, summary, active_entities = await _load_checkpoint_session_state(
+    messages, summary, active_entities, context_usage = await _load_checkpoint_session_state(
         runtime.checkpointer, chat_session.thread_id
     )
     return SessionResponse(
@@ -156,6 +168,7 @@ async def get_active_session(
         messages=messages,
         running_summary=summary,
         active_entities=active_entities,
+        context_usage=context_usage,
     )
 
 

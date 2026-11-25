@@ -87,6 +87,7 @@ export const SessionResponseSchema = z.object({
   messages: z.array(ChatMessageSchema).default([]),
   running_summary: z.string().default(""),
   active_entities: z.record(z.unknown()).default({}),
+  context_usage: ContextUsageSchema.nullable().optional(),
 });
 export type SessionResponse = z.infer<typeof SessionResponseSchema>;
 

@@ -25,6 +25,7 @@ class AgentState(TypedDict, total=False):
     external_tool_hint: str
     country_code: str
     external_url: str | None
+    unindexed_models: list[str]
     retrieved_chunks: list[dict[str, Any]]
     lca_rows: list[dict[str, Any]]
     tool_outputs: list[dict[str, Any]]
@@ -62,6 +63,7 @@ def build_turn_input(
         external_tool_hint="none",
         country_code="de",
         external_url=None,
+        unindexed_models=[],
         retrieved_chunks=[],
         lca_rows=[],
         tool_outputs=[],

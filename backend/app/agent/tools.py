@@ -2,8 +2,11 @@
 
 import asyncio
 import json
+import re
 import sys
-from typing import Literal, Protocol
+from html.parser import HTMLParser
+from typing import Any, Literal, Protocol
+from urllib.parse import urlsplit, urlunsplit
 
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from pydantic import BaseModel
@@ -16,6 +19,33 @@ from app.core.logging import get_logger
 logger = get_logger(__name__)
 
 _MAX_TOOL_CONTENT_CHARS = 5500
+_MAX_HTML_FETCH_CHARS = 180_000
+_MCP_FAILURE_MARKERS = (
+    "returned non-zero exit status",
+    "failed to fetch",
+    "robots.txt",
+)
+_SKIP_HTML_TAGS = frozenset({"script", "style", "noscript", "svg", "nav", "header", "footer"})
+_BLOCK_HTML_TAGS = frozenset(
+    {
+        "p",
+        "div",
+        "section",
+        "article",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "li",
+        "br",
+        "tr",
+        "td",
+        "th",
+    }
+)
+_HTML_DETECT_RE = re.compile(r"<\s*(?:!doctype|html|body|div|p)\b", re.IGNORECASE)
 _ALLOWED_ENERGY_CHARTS_COUNTRIES = frozenset(
     {
         "de",
@@ -89,6 +119,122 @@ class ExternalToolRunner(Protocol):
         ...
 
 
+def _canonicalize_apple_env_url(url: str) -> str:
+    """Normalize apple.com/environment URLs to https://www.apple.com/environment/ to avoid 301s."""
+    cleaned = url.strip()
+    parsed = urlsplit(cleaned)
+    host = (parsed.hostname or "").lower()
+    if host not in {"apple.com", "www.apple.com"}:
+        return cleaned
+    netloc = parsed.netloc
+    if host == "apple.com":
+        netloc = f"www.{netloc}" if not netloc.lower().startswith("www.") else netloc
+    path = parsed.path or "/environment/"
+    if path == "/environment":
+        path = "/environment/"
+    return urlunsplit((parsed.scheme, netloc, path, parsed.query, parsed.fragment))
+
+
+class _ReadableTextParser(HTMLParser):
+    """Lightweight stdlib HTML-to-text extractor skipping scripts, styles, and nav chrome."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self.title_parts: list[str] = []
+        self.description: str = ""
+        self._chunks: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        lower = tag.lower()
+        if lower in _SKIP_HTML_TAGS:
+            self._skip_depth += 1
+            return
+        if lower == "title":
+            self._in_title = True
+        elif lower == "meta":
+            attr_map = {k.lower(): (v or "") for k, v in attrs}
+            if attr_map.get("name", "").lower() == "description" or (
+                attr_map.get("property", "").lower() == "og:description" and not self.description
+            ):
+                content = attr_map.get("content", "").strip()
+                if content:
+                    self.description = content
+        elif self._skip_depth == 0 and lower in _BLOCK_HTML_TAGS:
+            self._chunks.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        lower = tag.lower()
+        if lower in _SKIP_HTML_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if lower == "title":
+            self._in_title = False
+        elif self._skip_depth == 0 and lower in _BLOCK_HTML_TAGS:
+            self._chunks.append("\n")
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self.title_parts.append(data)
+        if self._skip_depth > 0:
+            return
+        self._chunks.append(data)
+
+
+def extract_readable_text_from_html(raw_text: str) -> str:
+    """Strip MCP preamble and HTML chrome, returning deduplicated readable text."""
+    lines = raw_text.splitlines()
+    while lines and (
+        (lines[0].startswith("Content type ") and "cannot be simplified" in lines[0])
+        or lines[0].startswith(("Contents of https://", "Contents of http://"))
+    ):
+        lines.pop(0)
+    body = "\n".join(lines).strip()
+    if not body:
+        return ""
+    if not _HTML_DETECT_RE.search(body):
+        return re.sub(r"\n{3,}", "\n\n", body)
+
+    parser = _ReadableTextParser()
+    parser.feed(body)
+    parser.close()
+
+    output_lines: list[str] = []
+    title_text = re.sub(r"\s+", " ", "".join(parser.title_parts)).strip()
+    if title_text:
+        output_lines.append(title_text)
+    if parser.description:
+        output_lines.append(re.sub(r"\s+", " ", parser.description).strip())
+
+    raw_body_text = "".join(parser._chunks)
+    prev_line: str | None = None
+    for line in raw_body_text.splitlines():
+        compact = re.sub(r"\s+", " ", line).strip()
+        if not compact or compact == prev_line:
+            continue
+        output_lines.append(compact)
+        prev_line = compact
+
+    return "\n".join(output_lines)
+
+
+def _extract_mcp_text(output: Any) -> str:
+    """Extract text content from LangChain MCP tool outputs (string or content-block list)."""
+    if isinstance(output, str):
+        return output
+    if isinstance(output, list):
+        parts: list[str] = []
+        for item in output:
+            if isinstance(item, dict) and item.get("text") is not None:
+                parts.append(str(item["text"]))
+            elif isinstance(item, str):
+                parts.append(item)
+        if parts:
+            return "\n".join(parts)
+    return str(output)
+
+
 class PolicyGatedToolRunner:
     """Executes pinned mcp-server-fetch and zero-key public ecology APIs behind the SSRF gate."""
 
@@ -115,13 +261,18 @@ class PolicyGatedToolRunner:
             raise RuntimeError("mcp-server-fetch did not expose a 'fetch' tool")
 
         output = await asyncio.wait_for(
-            fetch_tool.ainvoke({"url": url, "max_length": _MAX_TOOL_CONTENT_CHARS}),
+            fetch_tool.ainvoke({"url": url, "max_length": _MAX_HTML_FETCH_CHARS, "raw": True}),
             timeout=self._settings.tool_timeout_seconds,
         )
-        return str(output)
+        text = _extract_mcp_text(output).strip()
+        lowered = text.lower()
+        if not text or any(marker in lowered for marker in _MCP_FAILURE_MARKERS):
+            raise RuntimeError(f"mcp-server-fetch returned unusable output: {text[:160]}")
+        return text
 
     async def fetch_apple_environment(self, url: str) -> ToolExecutionResult:
-        validated_url = await validate_external_url(url)
+        canonical_url = _canonicalize_apple_env_url(url)
+        validated_url = await validate_external_url(canonical_url)
         try:
             raw_text = await self._fetch_via_mcp(validated_url)
         except Exception as exc:
@@ -132,9 +283,11 @@ class PolicyGatedToolRunner:
             raw_text = await safe_https_get(
                 validated_url,
                 timeout_seconds=self._settings.tool_timeout_seconds,
+                max_bytes=_MAX_HTML_FETCH_CHARS,
             )
 
-        trimmed = raw_text.strip()[:_MAX_TOOL_CONTENT_CHARS]
+        readable = extract_readable_text_from_html(raw_text)
+        trimmed = readable[:_MAX_TOOL_CONTENT_CHARS]
         wrapped = wrap_untrusted_content("tool_output", trimmed, source=validated_url)
         return ToolExecutionResult(
             tool_name="mcp_fetch_apple_environment",

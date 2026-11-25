@@ -14,10 +14,27 @@ import { SafeMarkdown } from "./SafeMarkdown";
 
 const MAX_INPUT_CHARS = 2000;
 
-const STARTER_PROMPTS = [
-  "What is the carbon footprint and recycled material share of iPhone 17?",
-  "Compare the total carbon footprint across all indexed iPhone models",
-  "How clean is the German electricity grid right now for charging an iPhone?",
+interface StarterPrompt {
+  label: string;
+  prompt: string;
+}
+
+const STARTER_PROMPTS: StarterPrompt[] = [
+  {
+    label: "Direct RAG",
+    prompt:
+      "What recycled materials and fiber-based packaging are used in iPhone 17 (256GB), and what is its carbon footprint?",
+  },
+  {
+    label: "MCP Tool",
+    prompt:
+      "Fetch apple.com/environment to check Apple's latest 2030 carbon-neutrality progress and clean energy goals",
+  },
+  {
+    label: "MCP → Chart",
+    prompt:
+      "Compare the total carbon footprint of all indexed iPhone models in a chart and check the live German electricity grid renewable share for charging them",
+  },
 ];
 
 interface ChatPanelProps {
@@ -121,14 +138,17 @@ export function ChatPanel({
               hybrid RAG, deterministic LCA comparisons, and open ecology APIs.
             </p>
             <div className="mt-3 flex flex-col gap-2">
-              {STARTER_PROMPTS.map((prompt) => (
+              {STARTER_PROMPTS.map((item) => (
                 <button
-                  key={prompt}
+                  key={item.label}
                   type="button"
-                  onClick={() => onSend(prompt)}
-                  className="rounded-xl border border-slate-200/90 bg-slate-50/80 px-3 py-2 text-left text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent-eco)]/50 hover:bg-emerald-50/50"
+                  onClick={() => onSend(item.prompt)}
+                  className="flex flex-col items-start gap-1 rounded-xl border border-slate-200/90 bg-slate-50/80 px-3 py-2 text-left text-xs font-medium text-[var(--text-primary)] transition hover:border-[var(--accent-eco)]/50 hover:bg-emerald-50/50"
                 >
-                  {prompt}
+                  <span className="inline-flex items-center rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide text-[var(--accent-eco)]">
+                    {item.label}
+                  </span>
+                  <span>{item.prompt}</span>
                 </button>
               ))}
             </div>

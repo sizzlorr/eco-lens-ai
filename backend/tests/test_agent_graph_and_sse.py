@@ -306,6 +306,7 @@ async def test_single_model_rag_sse_streams_nodes_citations_context_and_clears_e
         assert "Attached UI chart" not in llm.last_stream_user_prompt
 
         citations_payload = next(d for t, d in events if t == "citations")
+        usage_payload = next(d for t, d in events if t == "context_usage")
         assert len(citations_payload["citations"]) == 1
         assert citations_payload["citations"][0]["model_name"] == "iPhone 16"
 
@@ -322,11 +323,13 @@ async def test_single_model_rag_sse_streams_nodes_citations_context_and_clears_e
         assert session_resp.status_code == 200
         assert session_resp.json()["thread_id"] == thread_id
         assert len(session_resp.json()["messages"]) == 2
+        assert session_resp.json()["context_usage"] == usage_payload
 
         reset_resp = await client.post("/api/v1/chat/session/reset", headers=headers)
         assert reset_resp.status_code == 200
         assert reset_resp.json()["thread_id"] != thread_id
         assert reset_resp.json()["messages"] == []
+        assert reset_resp.json()["context_usage"] is None
         assert await saver.aget_tuple({"configurable": {"thread_id": thread_id}}) is None
 
 
@@ -653,3 +656,88 @@ async def test_logout_and_login_clear_active_chat_session() -> None:
         assert session_after_login.status_code == 200
         assert session_after_login.json()["thread_id"] != second_thread_id
         assert session_after_login.json()["messages"] == []
+
+
+async def test_unindexed_iphone_model_returns_helpful_missing_model_message() -> None:
+    saver = MemorySaver()
+    llm = _FakeLLM(
+        intent_seq=[
+            IntentClassification(
+                intent="out_of_scope",
+                rewritten_query="iPhone 12 carbon footprint",
+                filters=MetadataFilters(model_names=["iPhone 12"], metric_focus="total_co2e"),
+            )
+        ]
+    )
+    runtime = ChatRuntime(
+        llm=llm,
+        retriever=_FakeRetriever(),
+        tool_runner=_FakeToolRunner(),
+        checkpointer=saver,
+    )
+    client, _db, token_a, _tb, _ua, _ub = _setup_chat_app(runtime)
+
+    async with client:
+        resp = await client.post(
+            "/api/v1/chat/stream",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"message": "What is the carbon footprint of iPhone 12?"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert events[-1][0] == "done"
+        tokens_text = "".join(d["text"] for t, d in events if t == "token")
+        assert "iPhone 12" in tokens_text
+        assert "iPhone 16" in tokens_text
+        assert "iPhone 17" in tokens_text
+        assert "admin" not in tokens_text.lower()
+        assert "I specialize in Apple iPhone Product Environmental Reports" not in tokens_text
+        # Skipped retrieve_context and went straight to generate_response.
+        completed_nodes = [d["node"] for t, d in events if t == "node_completed"]
+        assert completed_nodes == ["classify_intent", "generate_response", "validate_and_finalize"]
+
+
+async def test_mixed_indexed_and_unindexed_iphone_models_answers_for_indexed() -> None:
+    saver = MemorySaver()
+    llm = _FakeLLM(
+        intent_seq=[
+            IntentClassification(
+                intent="cross_model_chart",
+                rewritten_query="compare iPhone 12 and iPhone 17 carbon footprint",
+                filters=MetadataFilters(
+                    model_names=["iPhone 12", "iPhone 17"], metric_focus="total_co2e"
+                ),
+                needs_chart=True,
+            )
+        ],
+        tokens=["iPhone 17 has 54 kg CO2e [1]; iPhone 12 is not indexed yet."],
+    )
+    runtime = ChatRuntime(
+        llm=llm,
+        retriever=_FakeRetriever(
+            lca_rows=[
+                {
+                    "model_name": "iPhone 17",
+                    "release_year": 2025,
+                    "storage_gb": 256,
+                    "total_co2e_kg": 54.0,
+                }
+            ]
+        ),
+        tool_runner=_FakeToolRunner(),
+        checkpointer=saver,
+    )
+    client, _db, token_a, _tb, _ua, _ub = _setup_chat_app(runtime)
+
+    async with client:
+        resp = await client.post(
+            "/api/v1/chat/stream",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"message": "Compare iPhone 12 and iPhone 17"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert events[-1][0] == "done"
+        assert "iPhone 12" in llm.last_stream_user_prompt
+        assert "not present in the indexed PER knowledge base" in llm.last_stream_user_prompt
+        assert any(t == "chart_spec" for t, _ in events)

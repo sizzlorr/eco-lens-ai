@@ -2,7 +2,13 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 import { ContextFillIndicator } from "../components/ContextFillIndicator";
-import { createInitialGraphSnapshot } from "../components/graphTypes";
+import {
+  computeFullGraphViewport,
+  createInitialGraphSnapshot,
+  GRAPH_NODE_HEIGHT,
+  GRAPH_NODE_META,
+  GRAPH_NODE_WIDTH,
+} from "../components/graphTypes";
 import { LiveGraphCanvas } from "../components/LiveGraphCanvas";
 
 describe("ContextFillIndicator & LiveGraphCanvas", () => {
@@ -71,5 +77,27 @@ describe("ContextFillIndicator & LiveGraphCanvas", () => {
     );
     expect(screen.getByTestId("node-state-inspector")).toHaveTextContent("Retrieve Context");
     expect(screen.getByTestId("node-state-inspector")).toHaveTextContent('"chunks_retrieved": 8');
+  });
+
+  it("frames all 7 graph nodes inside unobstructed viewport bounds with chat open or collapsed", () => {
+    const cases = [
+      { width: 1440, height: 900, collapsed: false, minLeft: Math.min(1440 * 0.46, 660) + 32 },
+      { width: 1440, height: 900, collapsed: true, minLeft: 24 },
+    ];
+
+    for (const c of cases) {
+      const vp = computeFullGraphViewport(c.width, c.height, c.collapsed);
+      for (const meta of Object.values(GRAPH_NODE_META)) {
+        const left = meta.x * vp.zoom + vp.x;
+        const right = (meta.x + GRAPH_NODE_WIDTH) * vp.zoom + vp.x;
+        const top = meta.y * vp.zoom + vp.y;
+        const bottom = (meta.y + GRAPH_NODE_HEIGHT) * vp.zoom + vp.y;
+
+        expect(left).toBeGreaterThanOrEqual(c.minLeft);
+        expect(right).toBeLessThanOrEqual(c.width - 24);
+        expect(top).toBeGreaterThanOrEqual(76);
+        expect(bottom).toBeLessThanOrEqual(c.height - 24);
+      }
+    }
   });
 });

@@ -1,6 +1,7 @@
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { ChartRenderer } from "../components/ChartRenderer";
+import { buildModelColorMap, modelNameFromLabel } from "../components/chartColors";
 import { parseChartSpec } from "../types/schemas";
 
 describe("Zod ChartSpec Validation & ChartRenderer", () => {
@@ -70,5 +71,20 @@ describe("Zod ChartSpec Validation & ChartRenderer", () => {
     expect(
       screen.getByText("Chart data could not be validated against the visualization schema.")
     ).toBeInTheDocument();
+  });
+
+  it("assigns one stable distinct color per iPhone model across storage tiers", () => {
+    expect(modelNameFromLabel("iPhone 17 (512GB)")).toBe("iPhone 17");
+    expect(modelNameFromLabel("iPhone Duo (2048GB)")).toBe("iPhone Duo");
+
+    const colors = buildModelColorMap([
+      "iPhone 17 (256GB)",
+      "iPhone 17 (512GB)",
+      "iPhone 17e (256GB)",
+      "iPhone Duo (1024GB)",
+      "iPhone Duo (2048GB)",
+    ]);
+    expect(Array.from(colors.keys())).toEqual(["iPhone 17", "iPhone 17e", "iPhone Duo"]);
+    expect(new Set(colors.values()).size).toBe(3);
   });
 });

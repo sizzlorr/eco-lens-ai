@@ -68,6 +68,7 @@ function Workspace() {
         if (active) {
           setThreadId(session.thread_id);
           setMessages(session.messages);
+          setContextUsage(session.context_usage ?? null);
         }
       } catch {
         // Session will be resolved on first chat send if initial fetch fails.

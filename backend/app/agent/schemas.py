@@ -129,3 +129,4 @@ class SessionResponse(BaseModel):
     messages: list[ChatMessageView] = Field(default_factory=list)
     running_summary: str = ""
     active_entities: dict[str, Any] = Field(default_factory=dict)
+    context_usage: ContextUsage | None = None

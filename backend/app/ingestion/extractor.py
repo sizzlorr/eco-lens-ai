@@ -43,6 +43,8 @@ Return strictly valid JSON matching the schema:
    callout grids (`section_type="callout"`), numbered endnotes 1-8
    (`section_type="endnote"`), and narrative paragraphs
    (`section_type="narrative"`). Never summarize away verbatim numbers or footnotes.
+   Write units and chemical formulas as plain text (e.g., kg CO2e, CO2);
+   never use LaTeX or $...$ math notation.
 """.strip()
 
 

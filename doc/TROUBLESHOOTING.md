@@ -114,3 +114,18 @@ Tracks notable runtime, build, and integration errors encountered during develop
   - Updated `CloudAgentLLMClient.stream_text` in `backend/app/agent/llm.py` to treat retryable mid-stream failures (`429`/`5xx`/`TimeoutError`) as recoverable by passing `<already_streamed>` continuation context to remaining Gemini fallback models or OpenRouter, and cleanly finalizing partial responses if all upstreams fail.
   - Added a `15s` `SERVICE_UNAVAILABLE_COOLDOWN_SECONDS` cooldown for `503` models alongside the `60s` `429` cooldown.
   - Added regression tests `test_cloud_llm_stream_midstream_503_continues_on_fallback_model` and `test_cloud_llm_stream_midstream_503_recovers_gracefully_when_no_fallback_succeeds` in `backend/tests/test_agent_memory_and_citations.py`.
+
+---
+
+## 9. `mcp-server-fetch` fails silently via `ExtractArticle.js` and `generate_response` refuses external URLs
+
+- **Date / Component:** 2026-11-25 — `backend/app/agent/tools.py`, `backend/app/agent/graph.py`
+- **Problem:** Asking the chat agent to fetch `apple.com/environment` resulted in `"I cannot access external live web pages or URLs outside of the provided grounded sources"`, even though `execute_tools` reported `status="ok"`.
+- **Root Cause:**
+  1. With default `raw=False`, `mcp-server-fetch` invokes `readabilipy`, which shells out to `node ExtractArticle.js` and returned `Command '['node', 'ExtractArticle.js', ...]' returned non-zero exit status 1.` wrapped inside a LangChain text block (`list[dict]`) instead of raising an exception.
+  2. `https://www.apple.com/environment/` is ~120 KB of HTML with `<head>`/`<style>`/`<script>` before body content, so a `5500`-char raw slice cut off before sustainability copy, and bare `https://apple.com/environment` triggers a `301` redirect to `www.apple.com`.
+  3. `generate_response` instructed the LLM to use `"ONLY the grounded sources and structured LCA metrics provided below"` without naming `External live tool context` (`<untrusted_tool_output>`).
+- **Fix & Prevention:**
+  - Updated `PolicyGatedToolRunner._fetch_via_mcp` to pass `{"url": url, "max_length": 150_000, "raw": True}` (avoiding `node ExtractArticle.js` inside `python:3.12-slim` containers), unwrap LangChain text blocks cleanly, raise on `mcp-server-fetch` error strings so `safe_https_get` fallback triggers, canonicalize `apple.com/environment` → `https://www.apple.com/environment/`, and extract readable body text via stdlib `HTMLParser` (`extract_readable_text_from_html`) before capping to `5500` chars.
+  - Updated `generate_response` and `classify_intent` system prompts in `backend/app/agent/graph.py` to ground answers in `External live tool context` (`<untrusted_tool_output>`) as factual reference data.
+  - Added regression tests in `backend/tests/test_ssrf_and_tools.py`.

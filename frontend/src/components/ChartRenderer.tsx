@@ -2,6 +2,7 @@ import {
   Bar,
   BarChart,
   CartesianGrid,
+  Cell,
   Legend,
   Line,
   LineChart,
@@ -11,8 +12,7 @@ import {
   YAxis,
 } from "recharts";
 import { parseChartSpec } from "../types/schemas";
-
-const ECO_PALETTE = ["#059669", "#0284C7", "#0D9488", "#D97706", "#6366F1"];
+import { buildModelColorMap, CHART_PALETTE, modelNameFromLabel } from "./chartColors";
 
 interface ChartRendererProps {
   spec: unknown;
@@ -36,6 +36,16 @@ export function ChartRenderer({ spec }: ChartRendererProps) {
     }
     return row;
   });
+
+  // Single-series bar charts compare models directly: color each bar by its iPhone model.
+  const colorByModel = validated.chart_type !== "line" && validated.datasets.length === 1;
+  const modelColors = buildModelColorMap(validated.labels);
+  const modelLegendPayload = Array.from(modelColors.entries()).map(([model, color]) => ({
+    id: model,
+    value: model,
+    type: "square" as const,
+    color,
+  }));
 
   return (
     <div className="surface-content mt-3 rounded-2xl p-4" data-testid="recharts-container">
@@ -67,7 +77,7 @@ export function ChartRenderer({ spec }: ChartRendererProps) {
                   key={ds.label}
                   type="monotone"
                   dataKey={ds.label}
-                  stroke={ECO_PALETTE[idx % ECO_PALETTE.length]}
+                  stroke={CHART_PALETTE[idx % CHART_PALETTE.length]}
                   strokeWidth={2.2}
                   dot={{ r: 3.5 }}
                 />
@@ -86,15 +96,27 @@ export function ChartRenderer({ spec }: ChartRendererProps) {
                   fontSize: "12px",
                 }}
               />
-              <Legend wrapperStyle={{ fontSize: "11px" }} />
+              {colorByModel ? (
+                <Legend wrapperStyle={{ fontSize: "11px" }} payload={modelLegendPayload} />
+              ) : (
+                <Legend wrapperStyle={{ fontSize: "11px" }} />
+              )}
               {validated.datasets.map((ds, idx) => (
                 <Bar
                   key={ds.label}
                   dataKey={ds.label}
                   stackId={validated.chart_type === "stacked_bar" ? "lifecycle" : undefined}
-                  fill={ECO_PALETTE[idx % ECO_PALETTE.length]}
+                  fill={CHART_PALETTE[idx % CHART_PALETTE.length]}
                   radius={validated.chart_type === "stacked_bar" ? [0, 0, 0, 0] : [6, 6, 0, 0]}
-                />
+                >
+                  {colorByModel &&
+                    validated.labels.map((label) => (
+                      <Cell
+                        key={label}
+                        fill={modelColors.get(modelNameFromLabel(label)) ?? CHART_PALETTE[0]}
+                      />
+                    ))}
+                </Bar>
               ))}
             </BarChart>
           )}

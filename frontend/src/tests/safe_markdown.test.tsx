@@ -2,6 +2,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { SafeMarkdown } from "../components/SafeMarkdown";
+import { normalizeLatexUnits, prettifySourceSnippet } from "../components/textCleanup";
 import { SourcesDrawer } from "../components/SourcesDrawer";
 
 describe("SafeMarkdown XSS Guard & Citations Drawer", () => {
@@ -85,5 +86,61 @@ describe("SafeMarkdown XSS Guard & Citations Drawer", () => {
     expect(onCit).toHaveBeenNthCalledWith(1, 1);
     expect(onCit).toHaveBeenNthCalledWith(2, 8);
     expect(onCit).toHaveBeenNthCalledWith(3, 10);
+  });
+
+  it("normalizes inline LaTeX environmental units while preserving ordinary currency", () => {
+    const sample =
+      "Saves 13 kg $\\text{CO}_2\\text{e}$ ($\\text{CO}_2$ / $CO_2$), $\\text{PM}_{2.5}$ at 5 $\\mu\\text{g/m}^3$, costing $50 to $100.";
+    expect(normalizeLatexUnits(sample)).toBe(
+      "Saves 13 kg CO₂e (CO₂ / CO₂), PM₂.₅ at 5 µg/m³, costing $50 to $100."
+    );
+
+    render(<SafeMarkdown content={sample} />);
+    expect(
+      screen.getByText(
+        "Saves 13 kg CO₂e (CO₂ / CO₂), PM₂.₅ at 5 µg/m³, costing $50 to $100."
+      )
+    ).toBeInTheDocument();
+  });
+
+  it("renders Grounded Sources snippets as structured Markdown with Unicode superscripts and XSS protection", () => {
+    const rawSnippet =
+      "### iPhone 17e (256GB) Net GHG Emissions: 47 kg CO2e<sup>3</sup> - **Production: Materials and Process Emissions**: 48% - **Production: Electricity**: 27% - **Renewable Energy Emissions**: 2% - **Transportation**: 5% - **Electricity for Charging (Use)**: 17% - **End-of-life Processing**: <1% <script>alert(1)</script>";
+
+    const prettified = prettifySourceSnippet(rawSnippet);
+    expect(prettified).not.toContain("<sup>");
+    expect(prettified).toContain("47 kg CO2e³");
+
+    const { container } = render(
+      <SourcesDrawer
+        isOpen={true}
+        highlightedIndex={1}
+        onClose={() => {}}
+        citations={[
+          {
+            index: 1,
+            document_title: "iPhone 17e Product Environmental Report",
+            model_name: "iPhone 17e",
+            release_year: 2026,
+            page_number: 2,
+            section_title: "GHG Emissions",
+            snippet: rawSnippet,
+            source_url: "https://www.apple.com/environment/",
+          },
+        ]}
+      />
+    );
+
+    const heading = screen.getByRole("heading", {
+      level: 3,
+      name: /iPhone 17e \(256GB\) Net GHG Emissions: 47 kg CO2e³/,
+    });
+    expect(heading).toBeInTheDocument();
+    expect(screen.getByText("Production: Materials and Process Emissions").tagName).toBe("STRONG");
+    expect(screen.getAllByRole("listitem")).toHaveLength(6);
+    expect(container.textContent).not.toContain("###");
+    expect(container.textContent).not.toContain("**");
+    expect(container.textContent).not.toContain("<sup>");
+    expect(container.querySelector("script")).toBeNull();
   });
 });
