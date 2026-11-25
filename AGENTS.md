@@ -23,6 +23,7 @@ Canonical specification: `doc/TECH_SPEC.md` (note: directory is `doc/`, not `doc
 - **PDF Ingestion:** Two-track extraction (`PyMuPDF4LLM` `page_chunks=True, write_images=False` + single Gemini 2.5 Flash native-PDF Pydantic pass); 300–500 token narrative chunks (10–15% overlap); atomic 0-overlap chunks for Markdown tables, multi-column callout grids, and numbered endnotes (`1`–`8`).
 
 ### Frontend (`frontend/`, React + TypeScript + Vite)
+- Design system (`doc/DESIGN_SYSTEM.md`): Pure CSS Apple Liquid Glass (Tailwind v4, no SVG/WebGL shaders, no glass-on-glass), full-page React Flow 7-node live canvas with floating Liquid Glass chat chrome.
 - React Flow live 7-node visualizer, Recharts interactive charts, clickable `[n]` inline citations + expandable Sources drawer, Live Context Fill Indicator, POST SSE (`fetch` + `ReadableStream`).
 - Never store tokens in `localStorage`/`sessionStorage`; keep access tokens in memory and send `credentials: "include"` for `HttpOnly` refresh cookies.
 

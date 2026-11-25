@@ -10,6 +10,7 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from slowapi.errors import RateLimitExceeded
 
+from app.agent.checkpointer import close_checkpointer, init_checkpointer
 from app.api.v1.router import api_router
 from app.core.config import Settings, get_settings
 from app.core.errors import register_exception_handlers
@@ -30,10 +31,16 @@ def _resolve_request_id(raw_header: str | None) -> str:
 
 
 @asynccontextmanager
-async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
-    """Dispose database connection pools cleanly on application shutdown."""
-    yield
-    await dispose_engine()
+async def lifespan(application: FastAPI) -> AsyncGenerator[None, None]:
+    """Manage NeonDB and LangGraph checkpointer pools across app lifecycle."""
+    cfg: Settings = getattr(application.state, "settings", None) or get_settings()
+    if cfg.app_env != "test":
+        await init_checkpointer(cfg)
+    try:
+        yield
+    finally:
+        await close_checkpointer()
+        await dispose_engine()
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -46,6 +53,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         version="0.1.0",
         lifespan=lifespan,
     )
+    application.state.settings = cfg
     application.state.limiter = limiter
     application.add_exception_handler(RateLimitExceeded, rate_limit_exceeded_handler)
 

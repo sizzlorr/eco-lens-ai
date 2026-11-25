@@ -86,7 +86,14 @@ class InMemoryAsyncSession:
         elif isinstance(obj, ChatSession):
             if obj.thread_id is None:
                 obj.thread_id = uuid4()
-            self.chat_sessions.append(obj)
+            if obj.is_active is None:
+                obj.is_active = True
+            if obj.created_at is None:
+                obj.created_at = now
+            if obj.updated_at is None:
+                obj.updated_at = now
+            if obj not in self.chat_sessions:
+                self.chat_sessions.append(obj)
 
     async def flush(self) -> None:
         return None
@@ -155,13 +162,33 @@ class InMemoryAsyncSession:
             if "document_id_1" in params:
                 rows_lca = [m for m in rows_lca if m.document_id == params["document_id_1"]]
             if "model_name_1" in params:
-                rows_lca = [m for m in rows_lca if m.model_name == params["model_name_1"]]
+                target_models = params["model_name_1"]
+                if isinstance(target_models, (list, tuple, set)):
+                    rows_lca = [m for m in rows_lca if m.model_name in target_models]
+                else:
+                    rows_lca = [m for m in rows_lca if m.model_name == target_models]
+            if "release_year_1" in params:
+                target_years = params["release_year_1"]
+                if isinstance(target_years, (list, tuple, set)):
+                    rows_lca = [m for m in rows_lca if m.release_year in target_years]
+                else:
+                    rows_lca = [m for m in rows_lca if m.release_year == target_years]
             if "storage_gb_1" in params:
                 rows_lca = [m for m in rows_lca if m.storage_gb == params["storage_gb_1"]]
             return sorted(rows_lca, key=lambda m: m.storage_gb)
 
         if entity is AuditLog:
             return sorted(self.audit_logs, key=lambda a: a.timestamp, reverse=True)[:50]
+
+        if entity is ChatSession:
+            rows_cs = list(self.chat_sessions)
+            if "thread_id_1" in params:
+                rows_cs = [c for c in rows_cs if c.thread_id == params["thread_id_1"]]
+            if "user_id_1" in params:
+                rows_cs = [c for c in rows_cs if c.user_id == params["user_id_1"]]
+            if "is_active_1" in params:
+                rows_cs = [c for c in rows_cs if c.is_active == params["is_active_1"]]
+            return sorted(rows_cs, key=lambda c: c.updated_at, reverse=True)
 
         return []
 
@@ -175,6 +202,15 @@ class InMemoryAsyncSession:
     async def execute(self, statement: Any) -> None:
         if getattr(statement, "is_update", False):
             params = statement.compile().params
+            sql_text = str(statement)
+            if "UPDATE chat_sessions" in sql_text:
+                user_id = params.get("user_id_1")
+                is_active_val = params.get("is_active")
+                for cs in self.chat_sessions:
+                    if cs.user_id == user_id and cs.is_active:
+                        cs.is_active = bool(is_active_val)
+                return
+
             revoked_at = params.get("revoked_at")
             family_id = params.get("family_id_1")
             user_id = params.get("user_id_1")

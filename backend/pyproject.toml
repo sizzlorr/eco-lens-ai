@@ -23,6 +23,11 @@ dependencies = [
     "pymupdf4llm>=0.0.17",
     "google-genai>=1.0.0",
     "httpx>=0.28.0",
+    "langgraph>=0.4.0",
+    "langgraph-checkpoint-postgres>=2.0.0",
+    "langchain-core>=0.3.0",
+    "langchain-mcp-adapters>=0.1.0",
+    "mcp-server-fetch>=0.6.0",
 ]
 
 [dependency-groups]
@@ -56,7 +61,19 @@ no_implicit_optional = true
 plugins = ["pydantic.mypy"]
 
 [[tool.mypy.overrides]]
-module = ["pgvector.*", "slowapi.*", "pymupdf4llm.*", "pymupdf.*", "fitz.*", "pikepdf.*", "google.*"]
+module = [
+    "pgvector.*",
+    "slowapi.*",
+    "pymupdf4llm.*",
+    "pymupdf.*",
+    "fitz.*",
+    "pikepdf.*",
+    "google.*",
+    "langgraph.*",
+    "langchain_core.*",
+    "langchain_mcp_adapters.*",
+    "mcp_server_fetch.*",
+]
 ignore_missing_imports = true
 
 [tool.pytest.ini_options]

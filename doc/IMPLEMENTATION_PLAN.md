@@ -11,7 +11,7 @@
 | Area | Proposed Default | Alternative / Notes | Status |
 | :--- | :--- | :--- | :--- |
 | Starter cleanup & Git init | Retire `src/pythonproject`, root `pyproject.toml`, `uv.lock`; run `git init` in Phase 1 | Keep root `pyproject.toml` as workspace wrapper | Approved (git already initialized; starter files removed) |
-| Carbon-intensity external APIs | Zero-key public APIs (`api.carbonintensity.org.uk`, Open-Meteo) | Add Electricity Maps if API key is available | Approved (zero-key public APIs only: api.carbonintensity.org.uk, Open-Meteo) |
+| Carbon-intensity external APIs | Zero-key public ecology APIs (`api.energy-charts.info`, `air-quality-api.open-meteo.com`, `api.open-meteo.com`) | Add Electricity Maps if API key is available | Approved (zero-key public APIs: Fraunhofer Energy-Charts & Open-Meteo Air Quality/Solar) |
 | Edge reverse proxy (Phase 5) | `nginxinc/nginx-unprivileged:alpine` (~15–20 MB RAM; `cloudflared` handles TLS) | Caddy (~35–45 MB RAM, simpler config) | Approved (`nginxinc/nginx-unprivileged:alpine`) |
 | Access token transport (Phases 2 & 4) | 15-min JWT in React memory (`Authorization: Bearer`) + `HttpOnly; Secure; SameSite=Lax` refresh cookie | Store both access & refresh tokens in `HttpOnly` cookies | Approved (15-min JWT in React memory + HttpOnly; Secure; SameSite=Lax refresh cookie) |
 | Frontend Node runtime | Upgrade local Node `v18.19.1` → Node 20 LTS before Phase 4 (or run inside Docker `node:20-alpine`) | Pin Vite 5 / ESLint versions for Node 18 | Approved (Node 22.22.3 via nvm) |

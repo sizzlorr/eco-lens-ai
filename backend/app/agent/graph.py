@@ -1,0 +1,617 @@
+"""7-node conditional LangGraph workflow for grounded Apple PER Q&A, charts, and MCP tools."""
+
+import time
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any
+from uuid import UUID
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, StateGraph
+from langgraph.graph.state import CompiledStateGraph
+from pydantic import BaseModel
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.agent.chart_builder import build_chart_spec_from_lca
+from app.agent.citations import align_and_filter_citations, build_numbered_source_context
+from app.agent.guardrails import wrap_untrusted_content
+from app.agent.llm import AgentLLMClient
+from app.agent.memory import (
+    MAX_OUTPUT_TOKENS,
+    MAX_RAG_TOKENS,
+    MAX_TOOL_TOKENS,
+    TOTAL_TURN_BUDGET,
+    compute_context_usage,
+    select_history_window,
+    should_compress_summary,
+    trim_chunks_to_budget,
+    trim_tools_to_budget,
+)
+from app.agent.retrieval import Retriever
+from app.agent.schemas import (
+    CitationItem,
+    IntentClassification,
+    LcaFilterParams,
+    MetadataFilters,
+    RelevanceGrade,
+)
+from app.agent.ssrf import SsrfBlockedError
+from app.agent.state import AgentState
+from app.agent.tools import ExternalToolRunner
+from app.core.config import Settings
+from app.core.logging import get_logger
+from app.ingestion.chunker import estimate_tokens
+from app.services.audit import record_audit_event
+
+logger = get_logger(__name__)
+
+
+class _SummaryOutput(BaseModel):
+    summary: str
+
+
+@dataclass(slots=True)
+class AgentDependencies:
+    """Runtime dependencies injected into the 7-node LangGraph workflow."""
+
+    llm: AgentLLMClient
+    retriever: Retriever
+    tool_runner: ExternalToolRunner
+    db_session: AsyncSession
+    settings: Settings
+
+
+def _emit(event_type: str, data: dict[str, Any]) -> None:
+    try:
+        writer = get_stream_writer()
+        writer({"type": event_type, "data": data})
+    except Exception:
+        return
+
+
+def build_agent_graph(
+    deps: AgentDependencies,
+    checkpointer: BaseCheckpointSaver[Any],
+) -> CompiledStateGraph[Any, Any, Any, Any]:
+    """Compile the 7-node conditional LangGraph StateGraph with checkpointing."""
+
+    async def classify_intent(state: AgentState) -> dict[str, Any]:
+        node_name = "classify_intent"
+        start_ns = time.perf_counter_ns()
+        _emit("node_started", {"node": node_name})
+
+        user_input = state.get("user_input", "")
+        canonical_models = state.get("canonical_models") or []
+        running_summary = state.get("running_summary", "")
+        recent_messages = (state.get("messages") or [])[-4:]
+        active_entities = state.get("active_entities") or {}
+        rewrite_count = int(state.get("rewrite_count", 0))
+
+        history_lines = "\n".join(
+            f"{str(m.get('role', 'user')).upper()}: {str(m.get('content', ''))}"
+            for m in recent_messages
+        )
+        system_prompt = (
+            "You are an intent classifier and query rewriter for the Apple Product Environmental "
+            "Reports (PER) Sustainability & LCA Copilot.\n"
+            f"Canonical indexed iPhone models: {canonical_models}\n"
+            f"Previously active entities: {active_entities}\n"
+            "Classify the user's request strictly into one intent:\n"
+            "- single_model_rag: factual sustainability/materials/packaging/emissions question\n"
+            "- cross_model_chart: comparison or trend across iPhone models or storage tiers\n"
+            "- external_tool: requires live external info (apple.com/environment, European "
+            "electricity grid renewable share via eu_grid_renewables, air quality/CO2 via "
+            "open_meteo_air_quality, or solar irradiance via open_meteo_solar)\n"
+            "- hybrid: needs both PER RAG/LCA data and live external tool data\n"
+            "- clarify_storage: asks for exact carbon footprint of a model without specifying "
+            "storage capacity when storage-tier disambiguation is required\n"
+            "- out_of_scope: unrelated to Apple sustainability, iPhone PERs, or grid carbon\n"
+            "Rewrite follow-up queries into standalone search queries using canonical models."
+        )
+        prompt_body = (
+            f"Running summary:\n{running_summary or '(none)'}\n\n"
+            f"Recent messages:\n{history_lines or '(none)'}\n\n"
+            f"Current query (rewrite attempt {rewrite_count}):\n"
+            f"{wrap_untrusted_content('user_query', user_input)}"
+        )
+
+        result = await deps.llm.generate_structured(
+            system_prompt=system_prompt,
+            user_prompt=prompt_body,
+            response_model=IntentClassification,
+            max_output_tokens=1024,
+        )
+
+        # Keep only canonical model names if DB list is populated.
+        valid_models = (
+            [m for m in result.filters.model_names if m in canonical_models]
+            if canonical_models
+            else list(result.filters.model_names)
+        )
+        filters_dict = result.filters.model_copy(update={"model_names": valid_models}).model_dump()
+        updates: dict[str, Any] = {
+            "intent": result.intent,
+            "rewritten_query": result.rewritten_query.strip() or user_input,
+            "metadata_filters": filters_dict,
+            "needs_chart": result.needs_chart or result.intent == "cross_model_chart",
+            "needs_external_tool": result.needs_external_tool
+            or result.intent in {"external_tool", "hybrid"},
+            "external_tool_hint": result.external_tool_hint,
+            "country_code": result.country_code,
+            "external_url": result.external_url,
+            "clarification_question": result.clarification_reason,
+        }
+
+        latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+        _emit(
+            "state_diff",
+            {
+                "node": node_name,
+                "diff": {
+                    "intent": updates["intent"],
+                    "rewritten_query": updates["rewritten_query"],
+                    "models": valid_models,
+                    "needs_chart": updates["needs_chart"],
+                    "needs_external_tool": updates["needs_external_tool"],
+                },
+            },
+        )
+        _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+        return updates
+
+    async def retrieve_context(state: AgentState) -> dict[str, Any]:
+        node_name = "retrieve_context"
+        start_ns = time.perf_counter_ns()
+        _emit("node_started", {"node": node_name})
+
+        query_text = state.get("rewritten_query") or state.get("user_input", "")
+        filters = MetadataFilters.model_validate(state.get("metadata_filters") or {})
+
+        chunks = await deps.retriever.hybrid_search(
+            deps.db_session,
+            query_text=query_text,
+            filters=filters,
+            top_k_each=20,
+            final_k=8,
+        )
+        lca_rows: list[dict[str, Any]] = []
+        if (
+            state.get("needs_chart")
+            or filters.metric_focus in {"total_co2e", "lifecycle", "recycled", "packaging"}
+            or bool(filters.model_names)
+        ):
+            lca_rows = await deps.retriever.query_lca_metrics(
+                deps.db_session,
+                LcaFilterParams(
+                    model_names=filters.model_names,
+                    release_years=filters.release_years,
+                    storage_gb=filters.storage_gb,
+                ),
+            )
+
+        chunk_dicts = [c.model_dump() for c in chunks]
+        latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+        _emit(
+            "state_diff",
+            {
+                "node": node_name,
+                "diff": {"chunks_retrieved": len(chunk_dicts), "lca_rows": len(lca_rows)},
+            },
+        )
+        _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+        return {"retrieved_chunks": chunk_dicts, "lca_rows": lca_rows}
+
+    async def grade_relevance(state: AgentState) -> dict[str, Any]:
+        node_name = "grade_relevance"
+        start_ns = time.perf_counter_ns()
+        _emit("node_started", {"node": node_name})
+
+        chunks = state.get("retrieved_chunks") or []
+        lca_rows = state.get("lca_rows") or []
+        rewrite_count = int(state.get("rewrite_count", 0))
+        max_rewrites = deps.settings.max_query_rewrites
+
+        if not chunks and not lca_rows:
+            if state.get("needs_external_tool"):
+                grade_value = "sufficient"
+                next_rewrites = rewrite_count
+                refined_query = state.get("rewritten_query", "")
+            elif rewrite_count < max_rewrites:
+                grade_value = "rewrite"
+                next_rewrites = rewrite_count + 1
+                refined_query = state.get("rewritten_query", "")
+            else:
+                grade_value = "insufficient"
+                next_rewrites = rewrite_count
+                refined_query = state.get("rewritten_query", "")
+        else:
+            snippet_preview = "\n".join(
+                f"- [{i + 1}] {c.get('model_name')} p.{c.get('page_number')}: "
+                f"{str(c.get('content', ''))[:220]}"
+                for i, c in enumerate(chunks[:6])
+            )
+            lca_preview = "\n".join(
+                f"- {r.get('model_name')} ({r.get('storage_gb')}GB): "
+                f"{r.get('total_co2e_kg')} kg CO2e"
+                for r in lca_rows[:8]
+            )
+            system_prompt = (
+                "Grade whether retrieved Apple PER chunks and structured LCA rows are relevant "
+                "and complete enough to answer the query. Choose 'rewrite' only if query terms "
+                "or model filters need refinement; choose 'clarify_storage' if a single-model "
+                "carbon footprint query omitted storage tier and multiple tiers exist."
+            )
+            user_prompt = (
+                f"Query: {state.get('rewritten_query', '')}\n"
+                f"LCA rows ({len(lca_rows)}):\n{lca_preview or '(none)'}\n"
+                f"Chunks preview:\n{snippet_preview or '(none)'}"
+            )
+            grade_res = await deps.llm.generate_structured(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=RelevanceGrade,
+                max_output_tokens=1024,
+            )
+            grade_value = grade_res.grade
+            if grade_value == "rewrite" and rewrite_count >= max_rewrites:
+                grade_value = "sufficient" if (chunks or lca_rows) else "insufficient"
+            next_rewrites = rewrite_count + 1 if grade_value == "rewrite" else rewrite_count
+            refined_query = (
+                grade_res.refined_query.strip()
+                if grade_res.refined_query and grade_res.refined_query.strip()
+                else state.get("rewritten_query", "")
+            )
+
+        latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+        _emit(
+            "state_diff",
+            {
+                "node": node_name,
+                "diff": {"grade": grade_value, "rewrite_count": next_rewrites},
+            },
+        )
+        _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+        return {
+            "relevance_grade": grade_value,
+            "rewrite_count": next_rewrites,
+            "rewritten_query": refined_query,
+        }
+
+    async def execute_tools(state: AgentState) -> dict[str, Any]:
+        node_name = "execute_tools"
+        start_ns = time.perf_counter_ns()
+        _emit("node_started", {"node": node_name})
+
+        hint = state.get("external_tool_hint", "none")
+        country_code = state.get("country_code", "de")
+        target_url = state.get("external_url") or "https://www.apple.com/environment/"
+        tool_name = (
+            "eu_grid_renewables"
+            if hint == "eu_grid_renewables"
+            else "open_meteo_air_quality"
+            if hint == "open_meteo_air_quality"
+            else "open_meteo_solar"
+            if hint == "open_meteo_solar"
+            else "mcp_fetch_apple_environment"
+        )
+        _emit("tool_called", {"tool": tool_name, "hint": hint})
+
+        outputs: list[dict[str, Any]] = []
+        degraded_notice: str | None = None
+        try:
+            if hint == "eu_grid_renewables":
+                res = await deps.tool_runner.fetch_eu_grid_renewables(country_code=country_code)
+            elif hint == "open_meteo_air_quality":
+                res = await deps.tool_runner.fetch_open_meteo_air_quality()
+            elif hint == "open_meteo_solar":
+                res = await deps.tool_runner.fetch_open_meteo_solar()
+            else:
+                res = await deps.tool_runner.fetch_apple_environment(target_url)
+            outputs.append(res.model_dump())
+            _emit(
+                "tool_result",
+                {"tool": res.tool_name, "status": res.status, "summary": res.summary},
+            )
+        except SsrfBlockedError as exc:
+            degraded_notice = (
+                "External URL request was blocked by security policy; "
+                "continuing with indexed Apple PER data only."
+            )
+            uid_raw = state.get("user_id")
+            user_uuid = UUID(uid_raw) if uid_raw else None
+            await record_audit_event(
+                deps.db_session,
+                request_id=state.get("request_id", "unknown"),
+                event_type="ssrf_blocked",
+                user_id=user_uuid,
+                ip_address=state.get("client_ip"),
+                details={"reason": exc.reason, "url": exc.url[:300]},
+                settings=deps.settings,
+                commit=True,
+            )
+            _emit(
+                "tool_result",
+                {"tool": tool_name, "status": "blocked", "summary": degraded_notice},
+            )
+        except Exception as exc:
+            logger.warning("external_tool_degraded", tool=tool_name, error_type=type(exc).__name__)
+            degraded_notice = (
+                "External live data source is temporarily unreachable; "
+                "answering from indexed Apple PER reports only."
+            )
+            _emit(
+                "tool_result",
+                {"tool": tool_name, "status": "error", "summary": degraded_notice},
+            )
+
+        latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+        _emit(
+            "state_diff",
+            {
+                "node": node_name,
+                "diff": {"tool_outputs": len(outputs), "degraded": bool(degraded_notice)},
+            },
+        )
+        _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+        return {"tool_outputs": outputs, "degraded_notice": degraded_notice}
+
+    async def build_chart_spec(state: AgentState) -> dict[str, Any]:
+        node_name = "build_chart_spec"
+        start_ns = time.perf_counter_ns()
+        _emit("node_started", {"node": node_name})
+
+        filters = MetadataFilters.model_validate(state.get("metadata_filters") or {})
+        lca_rows = state.get("lca_rows") or []
+        spec = build_chart_spec_from_lca(lca_rows, metric_focus=filters.metric_focus)
+        spec_dict = spec.model_dump() if spec is not None else None
+        if spec_dict is not None:
+            _emit("chart_spec", spec_dict)
+
+        latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+        _emit("state_diff", {"node": node_name, "diff": {"has_chart": spec_dict is not None}})
+        _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+        return {"chart_spec": spec_dict}
+
+    async def generate_response(state: AgentState) -> dict[str, Any]:
+        node_name = "generate_response"
+        start_ns = time.perf_counter_ns()
+        _emit("node_started", {"node": node_name})
+
+        intent = state.get("intent", "")
+        grade = state.get("relevance_grade", "")
+
+        if intent == "out_of_scope":
+            text_out = (
+                "I specialize in Apple iPhone Product Environmental Reports (PER), "
+                "life cycle carbon emissions, recycled materials, packaging, and grid carbon "
+                "intensity. Ask me about an iPhone model or sustainability comparison."
+            )
+            _emit("token", {"text": text_out})
+            latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+            _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+            return {"draft_response": text_out}
+
+        if intent == "clarify_storage" or grade == "clarify_storage":
+            reason = state.get("clarification_question") or ""
+            text_out = (
+                f"{reason} " if reason else ""
+            ) + "Which storage capacity tier (e.g., 128GB, 256GB, 512GB, or 1TB) would you like?"
+            _emit("token", {"text": text_out})
+            latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+            _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+            return {"draft_response": text_out}
+
+        history_text, _ = select_history_window(
+            state.get("messages") or [],
+            state.get("running_summary", ""),
+        )
+        budgeted_chunks, _ = trim_chunks_to_budget(
+            state.get("retrieved_chunks") or [], max_tokens=MAX_RAG_TOKENS
+        )
+        budgeted_tools, _ = trim_tools_to_budget(
+            state.get("tool_outputs") or [], max_tokens=MAX_TOOL_TOKENS
+        )
+        source_context, candidate_citations = build_numbered_source_context(
+            budgeted_chunks, state.get("lca_rows") or []
+        )
+        tools_context = "\n\n".join(str(t.get("content", "")) for t in budgeted_tools)
+        degraded = state.get("degraded_notice")
+
+        system_prompt = (
+            "You are EcoLensAI, an Apple Product Environmental Reports (PER) Sustainability & LCA "
+            "Copilot. Answer accurately and concisely using ONLY the grounded sources and "
+            "structured LCA metrics provided below. Cite retrieved PER chunks inline using "
+            "numbered markers like [1], [2]. Never invent numbers or citations. Render clean "
+            "Markdown and allow only https:// links if linking externally."
+        )
+        prompt_parts = [
+            f"Conversation history:\n{history_text or '(new session)'}",
+            f"Grounded Apple PER sources:\n{source_context or '(none retrieved)'}",
+        ]
+        if tools_context:
+            prompt_parts.append(f"External live tool context:\n{tools_context}")
+        if degraded:
+            prompt_parts.append(f"Notice to mention briefly: {degraded}")
+        prompt_parts.append(
+            f"User question:\n{wrap_untrusted_content('user_query', state.get('user_input', ''))}"
+        )
+
+        chunks_acc: list[str] = []
+        async for delta in deps.llm.stream_text(
+            system_prompt=system_prompt,
+            user_prompt="\n\n".join(prompt_parts),
+            max_output_tokens=MAX_OUTPUT_TOKENS,
+        ):
+            chunks_acc.append(delta)
+            _emit("token", {"text": delta})
+
+        draft = "".join(chunks_acc).strip()
+        latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+        _emit("state_diff", {"node": node_name, "diff": {"output_chars": len(draft)}})
+        _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+        return {
+            "draft_response": draft,
+            "citations": [c.model_dump() for c in candidate_citations],
+        }
+
+    async def validate_and_finalize(state: AgentState) -> dict[str, Any]:
+        node_name = "validate_and_finalize"
+        start_ns = time.perf_counter_ns()
+        _emit("node_started", {"node": node_name})
+
+        draft = state.get("draft_response", "")
+        candidate_citations = [
+            CitationItem.model_validate(c) for c in (state.get("citations") or [])
+        ]
+        final_text, aligned_citations = align_and_filter_citations(draft, candidate_citations)
+        aligned_dicts = [c.model_dump() for c in aligned_citations]
+        _emit("citations", {"citations": aligned_dicts})
+
+        prior_messages = list(state.get("messages") or [])
+        now_iso = datetime.now(UTC).isoformat()
+        updated_messages = [
+            *prior_messages,
+            {"role": "user", "content": state.get("user_input", ""), "created_at": now_iso},
+            {
+                "role": "assistant",
+                "content": final_text,
+                "created_at": now_iso,
+                "citations": aligned_dicts,
+                "chart_spec": state.get("chart_spec"),
+            },
+        ]
+
+        running_summary = state.get("running_summary", "")
+        if should_compress_summary(updated_messages):
+            older_text = "\n".join(
+                f"{str(m.get('role')).upper()}: {str(m.get('content', ''))[:400]}"
+                for m in updated_messages[:-6]
+            )
+            if older_text:
+                try:
+                    sum_res = await deps.llm.generate_structured(
+                        system_prompt=(
+                            "Compress earlier conversation turns into a concise <=250 token "
+                            "factual summary preserving iPhone models, storage tiers, and metrics."
+                        ),
+                        user_prompt=f"Previous summary:\n{running_summary}\n\nTurns:\n{older_text}",
+                        response_model=_SummaryOutput,
+                        max_output_tokens=512,
+                    )
+                    running_summary = sum_res.summary.strip()
+                except Exception as exc:
+                    logger.warning(
+                        "running_summary_compression_failed",
+                        error_type=type(exc).__name__,
+                    )
+
+        filters = MetadataFilters.model_validate(state.get("metadata_filters") or {})
+        active_entities = dict(state.get("active_entities") or {})
+        if filters.model_names:
+            active_entities["model_names"] = filters.model_names
+        if filters.storage_gb is not None:
+            active_entities["storage_gb"] = filters.storage_gb
+
+        _, history_tokens = select_history_window(prior_messages, state.get("running_summary", ""))
+        _, rag_tokens = trim_chunks_to_budget(state.get("retrieved_chunks") or [])
+        _, tool_tokens = trim_tools_to_budget(state.get("tool_outputs") or [])
+        output_tokens = estimate_tokens(final_text)
+        usage = compute_context_usage(
+            history_tokens=history_tokens,
+            rag_tokens=rag_tokens,
+            tool_tokens=tool_tokens,
+            output_tokens=output_tokens,
+            budget_tokens=TOTAL_TURN_BUDGET,
+        ).model_dump()
+        _emit("context_usage", usage)
+
+        latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
+        _emit(
+            "state_diff",
+            {
+                "node": node_name,
+                "diff": {
+                    "aligned_citations": len(aligned_dicts),
+                    "total_messages": len(updated_messages),
+                    "fill_pct": usage["fill_pct"],
+                },
+            },
+        )
+        _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
+
+        # Persist lightweight session state; clear ephemeral RAG/LCA/tool payloads.
+        return {
+            "messages": updated_messages,
+            "running_summary": running_summary,
+            "active_entities": active_entities,
+            "final_response": final_text,
+            "citations": aligned_dicts,
+            "context_usage": usage,
+            "retrieved_chunks": [],
+            "lca_rows": [],
+            "tool_outputs": [],
+            "draft_response": "",
+        }
+
+    def _route_after_classify(state: AgentState) -> str:
+        if state.get("intent") in {"out_of_scope", "clarify_storage"}:
+            return "generate_response"
+        return "retrieve_context"
+
+    def _route_after_grade(state: AgentState) -> str:
+        if state.get("relevance_grade") == "rewrite":
+            return "classify_intent"
+        if state.get("needs_external_tool"):
+            return "execute_tools"
+        if state.get("needs_chart") and (state.get("lca_rows") or []):
+            return "build_chart_spec"
+        return "generate_response"
+
+    def _route_after_tools(state: AgentState) -> str:
+        if state.get("needs_chart") and (state.get("lca_rows") or []):
+            return "build_chart_spec"
+        return "generate_response"
+
+    graph = StateGraph(AgentState)
+    graph.add_node("classify_intent", classify_intent)
+    graph.add_node("retrieve_context", retrieve_context)
+    graph.add_node("grade_relevance", grade_relevance)
+    graph.add_node("execute_tools", execute_tools)
+    graph.add_node("build_chart_spec", build_chart_spec)
+    graph.add_node("generate_response", generate_response)
+    graph.add_node("validate_and_finalize", validate_and_finalize)
+
+    graph.set_entry_point("classify_intent")
+    graph.add_conditional_edges(
+        "classify_intent",
+        _route_after_classify,
+        {
+            "retrieve_context": "retrieve_context",
+            "generate_response": "generate_response",
+        },
+    )
+    graph.add_edge("retrieve_context", "grade_relevance")
+    graph.add_conditional_edges(
+        "grade_relevance",
+        _route_after_grade,
+        {
+            "classify_intent": "classify_intent",
+            "execute_tools": "execute_tools",
+            "build_chart_spec": "build_chart_spec",
+            "generate_response": "generate_response",
+        },
+    )
+    graph.add_conditional_edges(
+        "execute_tools",
+        _route_after_tools,
+        {
+            "build_chart_spec": "build_chart_spec",
+            "generate_response": "generate_response",
+        },
+    )
+    graph.add_edge("build_chart_spec", "generate_response")
+    graph.add_edge("generate_response", "validate_and_finalize")
+    graph.add_edge("validate_and_finalize", END)
+
+    return graph.compile(checkpointer=checkpointer)

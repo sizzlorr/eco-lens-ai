@@ -12,6 +12,7 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
+from app.agent.llm import extract_json_payload
 from app.core.config import Settings
 from app.core.logging import get_logger
 from app.ingestion.schemas import (
@@ -134,6 +135,7 @@ class GeminiNativePdfExtractor:
             response_mime_type="application/json",
             response_schema=ExtractedPerDocument,
             temperature=0.0,
+            thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
         )
         pdf_part = genai_types.Part.from_bytes(data=raw_bytes, mime_type="application/pdf")
         prompt_part = genai_types.Part.from_text(text=_EXTRACTION_PROMPT)
@@ -150,7 +152,7 @@ class GeminiNativePdfExtractor:
         if isinstance(parsed, ExtractedPerDocument):
             return parsed
         text = getattr(response, "text", None) or ""
-        return ExtractedPerDocument.model_validate_json(text)
+        return ExtractedPerDocument.model_validate_json(extract_json_payload(text))
 
     async def _extract_with_openrouter(self, track_a: list[TrackAPage]) -> ExtractedPerDocument:
         combined_pages = "\n\n".join(
@@ -186,7 +188,7 @@ class GeminiNativePdfExtractor:
             data = resp.json()
 
         content = data["choices"][0]["message"]["content"]
-        return ExtractedPerDocument.model_validate_json(content)
+        return ExtractedPerDocument.model_validate_json(extract_json_payload(content))
 
 
 def reconcile_tracks(

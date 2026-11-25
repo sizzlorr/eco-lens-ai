@@ -52,3 +52,29 @@ Tracks notable runtime, build, and integration errors encountered during develop
   - Updated default `GEMINI_MODEL` to `gemini-3.6-flash` in `backend/app/core/config.py` and `.env.example` (set `GEMINI_MODEL=gemini-3.6-flash` in local `.env`).
   - Added `GEMINI_FALLBACK_MODELS` (`["gemini-3.5-flash", "gemini-3.5-flash-lite"]`) so `GeminiNativePdfExtractor` cascades across alternative Gemini Flash models on `429`/`5xx`/timeout before falling back to OpenRouter.
   - Added unit tests in `backend/tests/test_ingestion_pipeline.py` verifying Gemini model cascade and OpenRouter fallback behavior.
+
+---
+
+## 4. `api.carbonintensity.org.uk` geo-blocked; replaced with Energy-Charts & Open-Meteo
+
+- **Date / Component:** 2026-11-25 — `backend/app/agent/ssrf.py`, `backend/app/agent/tools.py`, `backend/app/agent/schemas.py`, `backend/app/agent/graph.py`
+- **Problem:** `https://api.carbonintensity.org.uk/intensity` is blocked/not accessible from the user's geographic region.
+- **Root Cause:** Regional access restriction on the UK National Grid Carbon Intensity API.
+- **Fix & Prevention:**
+  - Replaced `api.carbonintensity.org.uk` in the SSRF allowlist (`ssrf.py`) and `PolicyGatedToolRunner` (`tools.py`) with globally accessible, zero-API-key ecology endpoints verified `200 OK` from the local network:
+    1. **Fraunhofer ISE Energy-Charts** (`https://api.energy-charts.info/signal?country=<cc>`) for live European grid renewable share % and cleanliness signal.
+    2. **Open-Meteo Air Quality** (`https://air-quality-api.open-meteo.com/v1/air-quality`) for European AQI, PM2.5, PM10, and atmospheric CO2 (ppm).
+    3. **Open-Meteo Solar** (`https://api.open-meteo.com/v1/forecast`) for solar irradiance.
+  - Updated `test_ssrf_and_tools.py` to confirm `api.carbonintensity.org.uk` is denied by the SSRF allowlist while the new endpoints are covered by unit tests.
+
+---
+
+## 5. Gemini 3.x thinking tokens truncate structured JSON (`FinishReason.MAX_TOKENS`)
+
+- **Date / Component:** 2026-11-25 — `backend/app/agent/llm.py`, `backend/app/agent/graph.py`, `backend/app/ingestion/extractor.py`
+- **Problem:** Live SSE chat failed at `grade_relevance` (and timed out/truncated in `classify_intent`) with `pydantic_core.ValidationError: Invalid JSON` on `'Here is the JSON requested:\n```json'` (`FinishReason.MAX_TOKENS`) and 8–12s latency.
+- **Root Cause:** On Gemini 3.x Flash models, default thinking tokens count against `max_output_tokens` (`300` in `grade_relevance`, `600` in `classify_intent`), exhausting the token cap before the JSON payload could finish.
+- **Fix & Prevention:**
+  - Set `thinking_config=genai_types.ThinkingConfig(thinking_budget=0)` on Gemini structured and streaming calls in `backend/app/agent/llm.py` and `backend/app/ingestion/extractor.py` (cutting `grade_relevance` latency from ~8s to ~2.3s with `FinishReason.STOP`).
+  - Raised structured `max_output_tokens` in `backend/app/agent/graph.py` (`1024` for `classify_intent` and `grade_relevance`, `512` for rolling summary) and added `extract_json_payload` fence stripping.
+  - Added unit test coverage for `extract_json_payload` in `backend/tests/test_agent_memory_and_citations.py`.
