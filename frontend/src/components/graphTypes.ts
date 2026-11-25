@@ -25,11 +25,18 @@ export interface NodeRuntimeState {
 export interface GraphSnapshot {
   nodes: Record<LangGraphNodeId, NodeRuntimeState>;
   activeNodeId: LangGraphNodeId | null;
+  lastCompletedNodeId: LangGraphNodeId | null;
+  activeEdge: { source: LangGraphNodeId; target: LangGraphNodeId } | null;
+  traversedEdges: string[];
   rewriteCount: number;
   toolName?: string;
   toolStatus?: "ok" | "blocked" | "error";
   usedChart: boolean;
   usedTools: boolean;
+}
+
+export function formatNodeLatency(latencyMs: number): string {
+  return latencyMs < 1 ? "<1 ms" : `${Math.round(latencyMs)} ms`;
 }
 
 export function createInitialGraphSnapshot(): GraphSnapshot {
@@ -44,6 +51,9 @@ export function createInitialGraphSnapshot(): GraphSnapshot {
       validate_and_finalize: { status: "idle" },
     },
     activeNodeId: null,
+    lastCompletedNodeId: null,
+    activeEdge: null,
+    traversedEdges: [],
     rewriteCount: 0,
     usedChart: false,
     usedTools: false,
@@ -61,43 +71,43 @@ export const GRAPH_NODE_META: Record<LangGraphNodeId, NodeMeta> = {
   classify_intent: {
     title: "Classify Intent",
     subtitle: "Query rewrite & filters",
-    x: 165,
-    y: 10,
+    x: 180,
+    y: 20,
   },
   retrieve_context: {
     title: "Retrieve Context",
     subtitle: "Hybrid RRF + LCA SQL",
-    x: 165,
-    y: 125,
+    x: 180,
+    y: 175,
   },
   grade_relevance: {
     title: "Grade Relevance",
     subtitle: "Coverage & rewrite loop",
-    x: 165,
-    y: 240,
+    x: 180,
+    y: 330,
   },
   execute_tools: {
     title: "Execute Tools",
     subtitle: "SSRF-gated MCP / APIs",
-    x: 10,
-    y: 370,
+    x: -20,
+    y: 495,
   },
   build_chart_spec: {
     title: "Build Chart Spec",
     subtitle: "Validated Recharts JSON",
-    x: 320,
-    y: 370,
+    x: 380,
+    y: 495,
   },
   generate_response: {
     title: "Generate Response",
     subtitle: "Grounded token stream",
-    x: 165,
-    y: 500,
+    x: 180,
+    y: 660,
   },
   validate_and_finalize: {
     title: "Validate & Finalize",
     subtitle: "Citations & context budget",
-    x: 165,
-    y: 620,
+    x: 180,
+    y: 815,
   },
 };

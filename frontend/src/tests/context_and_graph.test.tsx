@@ -34,10 +34,17 @@ describe("ContextFillIndicator & LiveGraphCanvas", () => {
   it("renders all 7 LangGraph nodes, latency pill, and state diff inspector", () => {
     const snap = createInitialGraphSnapshot();
     snap.activeNodeId = "retrieve_context";
+    snap.lastCompletedNodeId = "classify_intent";
+    snap.activeEdge = { source: "classify_intent", target: "retrieve_context" };
+    snap.traversedEdges = ["classify_intent->retrieve_context"];
     snap.nodes.classify_intent = {
       status: "completed",
       latencyMs: 318.4,
       stateDiff: { intent: "single_model_rag" },
+    };
+    snap.nodes.generate_response = {
+      status: "completed",
+      latencyMs: 0.2,
     };
     snap.nodes.retrieve_context = {
       status: "active",
@@ -57,6 +64,7 @@ describe("ContextFillIndicator & LiveGraphCanvas", () => {
     expect(screen.getByText("Validate & Finalize")).toBeInTheDocument();
 
     expect(screen.getByText("318 ms")).toBeInTheDocument();
+    expect(screen.getByText("<1 ms")).toBeInTheDocument();
     expect(screen.getByTestId("graph-node-retrieve_context")).toHaveAttribute(
       "data-status",
       "active"

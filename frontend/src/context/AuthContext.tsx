@@ -11,6 +11,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     let active = true;
     (async () => {
       const session = await api.refreshSession();
+      if (!session) {
+        api.clearTabSession();
+      }
       if (active) {
         setUser(session?.user ?? null);
         setIsLoading(false);
@@ -23,17 +26,23 @@ export function AuthProvider({ children }: { children: ReactNode }) {
 
   const signIn = useCallback(async (email: string, password: string) => {
     const res = await api.login(email, password);
+    api.markTabSession();
     setUser(res.user);
   }, []);
 
   const signUp = useCallback(async (email: string, password: string) => {
     const res = await api.register(email, password);
+    api.markTabSession();
     setUser(res.user);
   }, []);
 
   const signOut = useCallback(async () => {
-    await api.logout();
-    setUser(null);
+    try {
+      await api.logout();
+    } finally {
+      api.clearTabSession();
+      setUser(null);
+    }
   }, []);
 
   return (

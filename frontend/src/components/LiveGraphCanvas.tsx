@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
+  BaseEdge,
   Controls,
+  EdgeLabelRenderer,
   Handle,
   MarkerType,
   Position,
@@ -9,6 +11,7 @@ import {
   ReactFlowProvider,
   useReactFlow,
   type Edge,
+  type EdgeProps,
   type Node,
   type NodeProps,
 } from "@xyflow/react";
@@ -26,6 +29,7 @@ import {
   Wrench,
 } from "lucide-react";
 import {
+  formatNodeLatency,
   GRAPH_NODE_META,
   type GraphNodeStatus,
   type GraphSnapshot,
@@ -91,19 +95,39 @@ function GlassGraphNode({ data }: NodeProps<GlassFlowNode>) {
 
   return (
     <div
-      className={`glass-node w-[230px] px-3.5 py-2.5 ${borderClass} ${
+      className={`glass-node w-[256px] px-3.5 py-2.5 ${borderClass} ${
         data.isSelected ? "ring-2 ring-slate-400/50" : ""
       }`}
       data-testid={`graph-node-${data.nodeId}`}
       data-status={data.status}
     >
-      <Handle
-        type="target"
-        position={Position.Top}
-        className="!h-2 !w-2 !border-0 !bg-slate-400/70"
-      />
+      {data.nodeId !== "classify_intent" && (
+        <Handle
+          id="top"
+          type="target"
+          position={Position.Top}
+          className="!h-2 !w-2 !border-0 !bg-slate-400/70"
+        />
+      )}
+      {data.nodeId === "classify_intent" && (
+        <Handle
+          id="rewrite-in"
+          type="target"
+          position={Position.Right}
+          className="!h-2 !w-2 !border-0 !bg-amber-500/70"
+        />
+      )}
+      {data.nodeId === "build_chart_spec" && (
+        <Handle
+          id="from-tools"
+          type="target"
+          position={Position.Left}
+          className="!h-2 !w-2 !border-0 !bg-slate-400/70"
+        />
+      )}
+
       <div className="flex items-start justify-between gap-2">
-        <div className="flex items-center gap-2.5">
+        <div className="flex min-w-0 flex-1 items-center gap-2.5">
           <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-xl ${iconTint}`}>
             {renderNodeIcon(data.nodeId)}
           </div>
@@ -140,21 +164,83 @@ function GlassGraphNode({ data }: NodeProps<GlassFlowNode>) {
           )}
           {data.latencyMs !== undefined && (
             <span className="font-mono-tabular shrink-0 rounded-full bg-emerald-50 px-1.5 py-0.5 font-medium text-[var(--accent-eco)]">
-              {data.latencyMs.toFixed(0)} ms
+              {formatNodeLatency(data.latencyMs)}
             </span>
           )}
         </div>
       )}
-      <Handle
-        type="source"
-        position={Position.Bottom}
-        className="!h-2 !w-2 !border-0 !bg-slate-400/70"
-      />
+
+      {data.nodeId !== "validate_and_finalize" && (
+        <Handle
+          id="bottom"
+          type="source"
+          position={Position.Bottom}
+          className="!h-2 !w-2 !border-0 !bg-slate-400/70"
+        />
+      )}
+      {data.nodeId === "grade_relevance" && (
+        <Handle
+          id="rewrite-out"
+          type="source"
+          position={Position.Right}
+          className="!h-2 !w-2 !border-0 !bg-amber-500/70"
+        />
+      )}
+      {data.nodeId === "execute_tools" && (
+        <Handle
+          id="to-chart"
+          type="source"
+          position={Position.Right}
+          className="!h-2 !w-2 !border-0 !bg-slate-400/70"
+        />
+      )}
     </div>
   );
 }
 
+function RewriteLoopEdge({
+  id,
+  sourceX,
+  sourceY,
+  targetX,
+  targetY,
+  label,
+  markerEnd,
+  style,
+}: EdgeProps) {
+  const loopX = Math.max(sourceX, targetX) + 56;
+  const r = 16;
+  const path = [
+    `M ${sourceX} ${sourceY}`,
+    `L ${loopX - r} ${sourceY}`,
+    `Q ${loopX} ${sourceY} ${loopX} ${sourceY - r}`,
+    `L ${loopX} ${targetY + r}`,
+    `Q ${loopX} ${targetY} ${loopX - r} ${targetY}`,
+    `L ${targetX} ${targetY}`,
+  ].join(" ");
+  const labelY = (sourceY + targetY) / 2;
+
+  return (
+    <>
+      <BaseEdge id={id} path={path} markerEnd={markerEnd} style={style} />
+      {label && (
+        <EdgeLabelRenderer>
+          <div
+            style={{
+              transform: `translate(-50%, -50%) translate(${loopX}px, ${labelY}px)`,
+            }}
+            className="pointer-events-none nodrag nopan absolute rounded-full border border-slate-200/80 bg-white/95 px-2 py-0.5 text-[10px] font-semibold text-slate-600 shadow-xs"
+          >
+            {label}
+          </div>
+        </EdgeLabelRenderer>
+      )}
+    </>
+  );
+}
+
 const NODE_TYPES = { glassNode: GlassGraphNode };
+const EDGE_TYPES = { rewriteLoop: RewriteLoopEdge };
 
 interface LiveGraphCanvasProps {
   snapshot: GraphSnapshot;
@@ -199,42 +285,52 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
   }, [snapshot.nodes, inspectedNodeId]);
 
   const edges: Edge[] = useMemo(() => {
-    const active = snapshot.activeNodeId;
-    const nodeStatus = snapshot.nodes;
-
     const makeEdge = (
       id: string,
       source: LangGraphNodeId,
       target: LangGraphNodeId,
-      options?: { label?: string; isRewrite?: boolean }
+      options?: {
+        label?: string;
+        isRewrite?: boolean;
+        sourceHandle?: string;
+        targetHandle?: string;
+        type?: string;
+      }
     ): Edge => {
-      const targetActive = active === target;
-      const bothCompleted =
-        nodeStatus[source].status === "completed" &&
-        (nodeStatus[target].status === "completed" || targetActive);
-      const isRewriteActive = Boolean(options?.isRewrite && snapshot.rewriteCount > 0);
+      const edgeKey = `${source}->${target}`;
+      const isActiveEdge =
+        snapshot.activeEdge?.source === source && snapshot.activeEdge?.target === target;
+      const isTraversed = snapshot.traversedEdges.includes(edgeKey);
+      const isRewriteUsed = Boolean(options?.isRewrite && (isTraversed || snapshot.rewriteCount > 0));
 
-      const stroke = targetActive
-        ? "#0284C7"
-        : isRewriteActive
-          ? "#D97706"
-          : bothCompleted
+      const stroke = isRewriteUsed
+        ? "#D97706"
+        : isActiveEdge
+          ? "#0284C7"
+          : isTraversed
             ? "#059669"
-            : "rgba(100, 116, 139, 0.45)";
+            : "rgba(100, 116, 139, 0.42)";
+
+      const isEngaged = isActiveEdge || isTraversed || isRewriteUsed;
 
       return {
         id,
         source,
         target,
+        sourceHandle: options?.sourceHandle ?? "bottom",
+        targetHandle: options?.targetHandle ?? "top",
+        type: options?.type,
         label: options?.label,
-        animated: !prefersReducedMotion && (targetActive || isRewriteActive),
+        animated: !prefersReducedMotion && isActiveEdge,
         markerEnd: { type: MarkerType.ArrowClosed, color: stroke, width: 16, height: 16 },
         style: {
           stroke,
-          strokeWidth: targetActive || bothCompleted ? 2.2 : 1.5,
-          strokeDasharray: !bothCompleted && !targetActive ? "5 4" : undefined,
+          strokeWidth: isEngaged ? 2.2 : 1.5,
+          strokeDasharray: isEngaged ? undefined : "5 4",
         },
         labelStyle: { fontSize: 10, fill: "#475569", fontWeight: 600 },
+        labelBgStyle: { fill: "rgba(255, 255, 255, 0.9)", rx: 6, ry: 6 },
+        labelBgPadding: [6, 3],
       };
     };
 
@@ -244,11 +340,17 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
       makeEdge("e-grade-rewrite", "grade_relevance", "classify_intent", {
         label: snapshot.rewriteCount > 0 ? `Rewrite #${snapshot.rewriteCount}` : "Rewrite",
         isRewrite: true,
+        sourceHandle: "rewrite-out",
+        targetHandle: "rewrite-in",
+        type: "rewriteLoop",
       }),
       makeEdge("e-grade-tools", "grade_relevance", "execute_tools", { label: "MCP / API" }),
       makeEdge("e-grade-chart", "grade_relevance", "build_chart_spec", { label: "Chart" }),
       makeEdge("e-grade-generate", "grade_relevance", "generate_response"),
-      makeEdge("e-tools-chart", "execute_tools", "build_chart_spec"),
+      makeEdge("e-tools-chart", "execute_tools", "build_chart_spec", {
+        sourceHandle: "to-chart",
+        targetHandle: "from-tools",
+      }),
       makeEdge("e-tools-generate", "execute_tools", "generate_response"),
       makeEdge("e-chart-generate", "build_chart_spec", "generate_response"),
       makeEdge("e-generate-finalize", "generate_response", "validate_and_finalize"),
@@ -266,7 +368,7 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
     // Shift camera center slightly left when desktop chat panel occupies the left ~46%.
     const desktopOffset =
       !chatCollapsed && typeof window !== "undefined" && window.innerWidth >= 1024 ? -180 : 0;
-    setCenter(meta.x + 115 + desktopOffset, meta.y + 34, {
+    setCenter(meta.x + 128 + desktopOffset, meta.y + 44, {
       zoom: 0.95,
       duration: prefersReducedMotion ? 0 : 420,
     });
@@ -286,6 +388,7 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
         nodes={nodes}
         edges={edges}
         nodeTypes={NODE_TYPES}
+        edgeTypes={EDGE_TYPES}
         onNodeClick={(_evt, node) => setSelectedNodeId(node.id as LangGraphNodeId)}
         onMoveStart={() => setAutoFollow(false)}
         fitView
@@ -297,6 +400,7 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
         <Background gap={26} size={1} color="rgba(15, 23, 42, 0.08)" />
         <Controls
           position="top-right"
+          showInteractive={false}
           className="!top-20 !right-4 !rounded-2xl !border !border-white/70 !bg-white/75 !shadow-md !backdrop-blur-md"
         />
       </ReactFlow>
@@ -331,7 +435,7 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
           </div>
           {inspectedState.latencyMs !== undefined && (
             <span className="font-mono-tabular rounded-full bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-[var(--accent-eco)]">
-              {inspectedState.latencyMs.toFixed(1)} ms
+              {formatNodeLatency(inspectedState.latencyMs)}
             </span>
           )}
         </div>

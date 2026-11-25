@@ -7,8 +7,8 @@ interface SafeMarkdownProps {
   onCitationClick?: (index: number) => void;
 }
 
-const CITATION_SPLIT_RE = /(\[\d+\])/g;
-const CITATION_NUM_RE = /^\[(\d+)\]$/;
+const CITATION_SPLIT_RE = /(\[\d+(?:\s*,\s*\d+)*\][.,;:!?)]*)/g;
+const CITATION_GROUP_RE = /^\[(\d+(?:\s*,\s*\d+)*)\]([.,;:!?)]*)$/;
 
 function renderTextWithCitations(
   children: ReactNode,
@@ -21,21 +21,27 @@ function renderTextWithCitations(
         return child;
       }
       return parts.map((part, idx) => {
-        const match = CITATION_NUM_RE.exec(part);
+        const match = CITATION_GROUP_RE.exec(part);
         if (!match) {
           return part;
         }
-        const citationIndex = Number(match[1]);
+        const indices = match[1].split(",").map((num) => Number(num.trim()));
+        const trailingPunct = match[2] ?? "";
         return (
-          <button
-            key={`cit-${citationIndex}-${idx}`}
-            type="button"
-            className="citation-pill font-mono-tabular"
-            onClick={() => onCitationClick?.(citationIndex)}
-            aria-label={`View source citation ${citationIndex}`}
-          >
-            [{citationIndex}]
-          </button>
+          <span key={`cit-${indices.join("-")}-${idx}`} className="whitespace-nowrap">
+            {indices.map((citationIndex, innerIdx) => (
+              <button
+                key={`cit-${citationIndex}-${idx}-${innerIdx}`}
+                type="button"
+                className="citation-pill font-mono-tabular"
+                onClick={() => onCitationClick?.(citationIndex)}
+                aria-label={`View source citation ${citationIndex}`}
+              >
+                [{citationIndex}]
+              </button>
+            ))}
+            {trailingPunct}
+          </span>
         );
       });
     }

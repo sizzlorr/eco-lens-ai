@@ -1,20 +1,25 @@
 """Authentication REST endpoints (register, login, refresh, logout, me)."""
 
 from typing import Annotated
+from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.agent.checkpointer import get_checkpointer, purge_checkpointer_threads
 from app.auth.dependencies import get_current_user
 from app.auth.jwt import (
     REFRESH_COOKIE_NAME,
+    TokenValidationError,
     clear_refresh_cookie,
+    decode_access_token,
     set_refresh_cookie,
 )
 from app.auth.schemas import AuthResponse, LoginRequest, RegisterRequest, UserPublic
 from app.auth.service import (
     AuthError,
     authenticate_user,
+    deactivate_user_chat_sessions,
     register_user,
     revoke_refresh_token,
     rotate_refresh_token,
@@ -30,6 +35,22 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 
 def _request_id(request: Request) -> str:
     return str(getattr(request.state, "request_id", "unknown"))
+
+
+async def _deactivate_and_purge_user_sessions(
+    session: AsyncSession,
+    *,
+    user_id: UUID,
+) -> None:
+    old_threads = await deactivate_user_chat_sessions(session, user_id=user_id)
+    if not old_threads:
+        return
+    await session.commit()
+    try:
+        checkpointer = get_checkpointer()
+    except RuntimeError:
+        checkpointer = None
+    await purge_checkpointer_threads(checkpointer, old_threads)
 
 
 @router.post("/register", response_model=AuthResponse, status_code=status.HTTP_201_CREATED)
@@ -84,6 +105,7 @@ async def login(
     except AuthError as exc:
         raise HTTPException(status_code=exc.status_code, detail=exc.message) from exc
 
+    await _deactivate_and_purge_user_sessions(session, user_id=user.id)
     set_refresh_cookie(response, raw_refresh, settings)
     return AuthResponse(
         access_token=access_token,
@@ -130,9 +152,19 @@ async def logout(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     settings: Annotated[Settings, Depends(get_settings)],
 ) -> None:
-    """Revoke the active refresh token and clear the HttpOnly cookie."""
+    """Revoke refresh token, clear HttpOnly cookie, and deactivate/purge active chat session."""
     raw_cookie = request.cookies.get(REFRESH_COOKIE_NAME)
-    await revoke_refresh_token(session, raw_refresh_token=raw_cookie)
+    user_id = await revoke_refresh_token(session, raw_refresh_token=raw_cookie)
+    if user_id is None:
+        auth_header = request.headers.get("Authorization", "")
+        if auth_header.lower().startswith("bearer "):
+            raw_access = auth_header[7:].strip()
+            try:
+                user_id = decode_access_token(raw_access, settings).sub
+            except TokenValidationError:
+                user_id = None
+    if user_id is not None:
+        await _deactivate_and_purge_user_sessions(session, user_id=user_id)
     clear_refresh_cookie(response, settings)
 
 

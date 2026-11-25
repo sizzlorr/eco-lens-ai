@@ -10,10 +10,10 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import StreamingResponse
 from langgraph.checkpoint.base import BaseCheckpointSaver
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.agent.checkpointer import get_checkpointer
+from app.agent.checkpointer import get_checkpointer, purge_checkpointer_threads
 from app.agent.graph import AgentDependencies, build_agent_graph
 from app.agent.guardrails import validate_chat_input
 from app.agent.llm import AgentLLMClient, CloudAgentLLMClient
@@ -22,6 +22,7 @@ from app.agent.schemas import ChatMessageView, ChatStreamRequest, SessionRespons
 from app.agent.state import build_turn_input
 from app.agent.tools import ExternalToolRunner, PolicyGatedToolRunner
 from app.auth.dependencies import get_current_user
+from app.auth.service import deactivate_user_chat_sessions
 from app.core.config import Settings, get_settings
 from app.core.logging import get_logger
 from app.core.rate_limit import limiter
@@ -162,16 +163,14 @@ async def get_active_session(
 async def reset_active_session(
     current_user: Annotated[User, Depends(get_current_user)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
+    runtime: Annotated[ChatRuntime, Depends(get_chat_runtime)],
 ) -> SessionResponse:
-    """Deactivate the current session and start a fresh thread_id for the caller."""
-    await session.execute(
-        update(ChatSession)
-        .where(ChatSession.user_id == current_user.id, ChatSession.is_active.is_(True))
-        .values(is_active=False)
-    )
+    """Deactivate the current session, purge its checkpoints, and start a fresh thread_id."""
+    old_threads = await deactivate_user_chat_sessions(session, user_id=current_user.id)
     fresh = ChatSession(thread_id=uuid4(), user_id=current_user.id, is_active=True)
     session.add(fresh)
     await session.commit()
+    await purge_checkpointer_threads(runtime.checkpointer, old_threads)
     return SessionResponse(thread_id=fresh.thread_id)
 
 

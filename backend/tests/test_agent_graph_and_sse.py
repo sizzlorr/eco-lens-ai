@@ -70,6 +70,8 @@ class _FakeLLM:
         self._grade_seq = list(grade_seq or [RelevanceGrade(grade="sufficient")])
         self._tokens = list(tokens or ["iPhone 16 emits ", "56 kg CO2e [1]."])
         self._stream_exc = stream_exc
+        self.last_stream_system_prompt = ""
+        self.last_stream_user_prompt = ""
 
     async def generate_structured(
         self,
@@ -78,8 +80,9 @@ class _FakeLLM:
         user_prompt: str,
         response_model: type[T],
         max_output_tokens: int = 1024,
+        prefer_fast: bool = False,
     ) -> T:
-        del system_prompt, user_prompt, max_output_tokens
+        del system_prompt, user_prompt, max_output_tokens, prefer_fast
         if response_model is IntentClassification:
             item = self._intent_seq.pop(0) if len(self._intent_seq) > 1 else self._intent_seq[0]
             return item  # type: ignore[return-value]
@@ -95,7 +98,9 @@ class _FakeLLM:
         user_prompt: str,
         max_output_tokens: int = 2000,
     ) -> AsyncIterator[str]:
-        del system_prompt, user_prompt, max_output_tokens
+        del max_output_tokens
+        self.last_stream_system_prompt = system_prompt
+        self.last_stream_user_prompt = user_prompt
         if self._stream_exc is not None:
             raise self._stream_exc
         for tok in self._tokens:
@@ -269,8 +274,9 @@ def _reset_limiter() -> None:
 
 async def test_single_model_rag_sse_streams_nodes_citations_context_and_clears_ephemeral() -> None:
     saver = MemorySaver()
+    llm = _FakeLLM()
     runtime = ChatRuntime(
-        llm=_FakeLLM(),
+        llm=llm,
         retriever=_FakeRetriever(),
         tool_runner=_FakeToolRunner(),
         checkpointer=saver,
@@ -296,6 +302,8 @@ async def test_single_model_rag_sse_streams_nodes_citations_context_and_clears_e
         assert "citations" in event_types
         assert "context_usage" in event_types
         assert event_types[-1] == "done"
+        assert "Do NOT draw ASCII/text charts" not in llm.last_stream_system_prompt
+        assert "Attached UI chart" not in llm.last_stream_user_prompt
 
         citations_payload = next(d for t, d in events if t == "citations")
         assert len(citations_payload["citations"]) == 1
@@ -319,6 +327,7 @@ async def test_single_model_rag_sse_streams_nodes_citations_context_and_clears_e
         assert reset_resp.status_code == 200
         assert reset_resp.json()["thread_id"] != thread_id
         assert reset_resp.json()["messages"] == []
+        assert await saver.aget_tuple({"configurable": {"thread_id": thread_id}}) is None
 
 
 async def test_cross_model_comparison_emits_chart_spec_and_rewrite_terminates() -> None:
@@ -381,6 +390,8 @@ async def test_cross_model_comparison_emits_chart_spec_and_rewrite_terminates() 
         ]
         assert len(grade_diffs) == 2
         assert grade_diffs[0]["diff"]["rewrite_count"] == 1
+        assert "Do NOT draw ASCII/text charts" in llm.last_stream_system_prompt
+        assert "Attached UI chart" in llm.last_stream_user_prompt
 
 
 async def test_external_tool_failure_degrades_gracefully_and_ssrf_is_audited() -> None:
@@ -590,3 +601,55 @@ async def test_hybrid_chart_rewrite_does_not_exceed_recursion_limit_10() -> None
         assert any(t == "tool_result" for t, _ in events)
         assert any(t == "chart_spec" for t, _ in events)
         assert any(t == "token" for t, _ in events)
+
+
+async def test_logout_and_login_clear_active_chat_session() -> None:
+    saver = MemorySaver()
+    runtime = ChatRuntime(
+        llm=_FakeLLM(),
+        retriever=_FakeRetriever(),
+        tool_runner=_FakeToolRunner(),
+        checkpointer=saver,
+    )
+    client, _db, token_a, _tb, user_a, _ub = _setup_chat_app(runtime)
+    headers_a = {"Authorization": f"Bearer {token_a}"}
+
+    async with client:
+        stream_resp = await client.post(
+            "/api/v1/chat/stream",
+            headers=headers_a,
+            json={"message": "What is the carbon footprint of iPhone 16 128GB?"},
+        )
+        assert stream_resp.status_code == 200
+        events = _parse_sse(stream_resp.text)
+        first_thread_id = next(d["thread_id"] for t, d in events if t == "done")
+
+        logout_resp = await client.post("/api/v1/auth/logout", headers=headers_a)
+        assert logout_resp.status_code == 204
+
+        session_after_logout = await client.get("/api/v1/chat/session", headers=headers_a)
+        assert session_after_logout.status_code == 200
+        second_thread_id = session_after_logout.json()["thread_id"]
+        assert second_thread_id != first_thread_id
+        assert session_after_logout.json()["messages"] == []
+
+        stream_resp_2 = await client.post(
+            "/api/v1/chat/stream",
+            headers=headers_a,
+            json={"message": "Follow-up on iPhone 16"},
+        )
+        assert stream_resp_2.status_code == 200
+
+        login_resp = await client.post(
+            "/api/v1/auth/login",
+            json={"email": user_a.email, "password": "Pass123!"},
+        )
+        assert login_resp.status_code == 200
+        new_token = login_resp.json()["access_token"]
+        session_after_login = await client.get(
+            "/api/v1/chat/session",
+            headers={"Authorization": f"Bearer {new_token}"},
+        )
+        assert session_after_login.status_code == 200
+        assert session_after_login.json()["thread_id"] != second_thread_id
+        assert session_after_login.json()["messages"] == []

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+import time
 from collections.abc import AsyncIterator
 from typing import Any, Protocol, TypeVar
 
@@ -20,6 +21,14 @@ logger = get_logger(__name__)
 
 _RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*([\s\S]*?)\s*```", re.IGNORECASE)
+RATE_LIMIT_COOLDOWN_SECONDS = 60.0
+SERVICE_UNAVAILABLE_COOLDOWN_SECONDS = 15.0
+_GEMINI_MODEL_COOLDOWNS: dict[str, float] = {}
+
+
+def clear_gemini_cooldowns() -> None:
+    """Reset in-memory Gemini 429 cooldown timers (primarily for tests)."""
+    _GEMINI_MODEL_COOLDOWNS.clear()
 
 
 def extract_json_payload(raw_text: str) -> str:
@@ -50,6 +59,7 @@ class AgentLLMClient(Protocol):
         user_prompt: str,
         response_model: type[T],
         max_output_tokens: int = 1024,
+        prefer_fast: bool = False,
     ) -> T:
         """Generate a schema-validated Pydantic response."""
         ...
@@ -68,13 +78,64 @@ class AgentLLMClient(Protocol):
 class CloudAgentLLMClient:
     """Google Gemini primary cascade with automatic OpenRouter fallback on 429/5xx."""
 
-    def __init__(self, settings: Settings) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        rate_limit_cooldown_seconds: float = RATE_LIMIT_COOLDOWN_SECONDS,
+    ) -> None:
         self._settings = settings
+        self._rate_limit_cooldown_seconds = rate_limit_cooldown_seconds
 
-    def _candidate_gemini_models(self) -> list[str]:
-        return list(
+    @staticmethod
+    def _ordered_models_for_mode(models: list[str], *, prefer_fast: bool) -> list[str]:
+        if not prefer_fast:
+            return models
+        lite_models = [m for m in models if "lite" in m.lower()]
+        standard_models = [m for m in models if "lite" not in m.lower()]
+        return [*lite_models, *standard_models]
+
+    def _mark_cooldown(self, model_name: str, seconds: float) -> None:
+        _GEMINI_MODEL_COOLDOWNS[model_name] = time.monotonic() + seconds
+
+    def _record_error_cooldown(self, model_name: str, exc: Exception) -> None:
+        if not isinstance(exc, genai_errors.APIError):
+            return
+        status_code = getattr(exc, "code", None)
+        if status_code == 429:
+            self._mark_cooldown(model_name, self._rate_limit_cooldown_seconds)
+        elif status_code == 503:
+            self._mark_cooldown(model_name, SERVICE_UNAVAILABLE_COOLDOWN_SECONDS)
+
+    @staticmethod
+    def _build_continuation_prompt(user_prompt: str, emitted_chunks: list[str]) -> str:
+        already_emitted = "".join(emitted_chunks)
+        return (
+            f"{user_prompt}\n\n"
+            "An earlier model already started answering and streamed this exact prefix before a "
+            "temporary interruption:\n"
+            f"<already_streamed>\n{already_emitted}\n</already_streamed>\n"
+            "Continue seamlessly from the exact end of <already_streamed> without repeating any "
+            "already-streamed words. Preserve inline citations like [1], [2]."
+        )
+
+    def _candidate_gemini_models(self, *, prefer_fast: bool = False) -> list[str]:
+        deduped = list(
             dict.fromkeys([self._settings.gemini_model, *self._settings.gemini_fallback_models])
         )
+        ordered = self._ordered_models_for_mode(deduped, prefer_fast=prefer_fast)
+
+        now = time.monotonic()
+        expired = [m for m, deadline in _GEMINI_MODEL_COOLDOWNS.items() if deadline <= now]
+        for model_name in expired:
+            _GEMINI_MODEL_COOLDOWNS.pop(model_name, None)
+
+        ready = [m for m in ordered if m not in _GEMINI_MODEL_COOLDOWNS]
+        if ready:
+            return ready
+        if self._settings.openrouter_api_key:
+            return []
+        return sorted(ordered, key=lambda m: _GEMINI_MODEL_COOLDOWNS.get(m, 0.0))
 
     @staticmethod
     def _is_retryable(exc: Exception) -> bool:
@@ -128,11 +189,19 @@ class CloudAgentLLMClient:
         user_prompt: str,
         response_model: type[T],
         max_output_tokens: int = 1024,
+        prefer_fast: bool = False,
     ) -> T:
         last_exc: Exception | None = None
         if self._settings.gemini_api_key:
             client = genai.Client(api_key=self._settings.gemini_api_key)
-            for model_name in self._candidate_gemini_models():
+            candidates = self._candidate_gemini_models(prefer_fast=prefer_fast)
+            if not candidates and self._settings.openrouter_api_key:
+                logger.info(
+                    "agent_llm_openrouter_fallback",
+                    reason="gemini_cooldown_active",
+                    mode="structured",
+                )
+            for model_name in candidates:
                 thinking_attempts = (
                     [True, False] if supports_thinking_budget_zero(model_name) else [False]
                 )
@@ -159,6 +228,7 @@ class CloudAgentLLMClient:
                         return response_model.model_validate_json(extract_json_payload(raw_text))
                     except (TimeoutError, genai_errors.APIError) as exc:
                         status_code = getattr(exc, "code", None)
+                        self._record_error_cooldown(model_name, exc)
                         if (
                             isinstance(exc, genai_errors.APIError)
                             and status_code == 400
@@ -243,14 +313,23 @@ class CloudAgentLLMClient:
         max_output_tokens: int = 2000,
     ) -> AsyncIterator[str]:
         last_exc: Exception | None = None
+        emitted_chunks: list[str] = []
+        active_prompt = user_prompt
+
         if self._settings.gemini_api_key:
             client = genai.Client(api_key=self._settings.gemini_api_key)
-            for model_name in self._candidate_gemini_models():
+            candidates = self._candidate_gemini_models(prefer_fast=False)
+            if not candidates and self._settings.openrouter_api_key:
+                logger.info(
+                    "agent_llm_openrouter_fallback",
+                    reason="gemini_cooldown_active",
+                    mode="stream",
+                )
+            for model_name in candidates:
                 thinking_attempts = (
                     [True, False] if supports_thinking_budget_zero(model_name) else [False]
                 )
                 for attempt_idx, use_thinking in enumerate(thinking_attempts):
-                    emitted_any = False
                     config = self._build_stream_config(
                         system_prompt=system_prompt,
                         max_output_tokens=max_output_tokens,
@@ -260,7 +339,7 @@ class CloudAgentLLMClient:
                         stream = await asyncio.wait_for(
                             client.aio.models.generate_content_stream(
                                 model=model_name,
-                                contents=user_prompt,
+                                contents=active_prompt,
                                 config=config,
                             ),
                             timeout=self._settings.llm_timeout_seconds,
@@ -268,13 +347,28 @@ class CloudAgentLLMClient:
                         async for chunk in stream:
                             text_delta = getattr(chunk, "text", None)
                             if text_delta:
-                                emitted_any = True
-                                yield str(text_delta)
+                                delta_str = str(text_delta)
+                                emitted_chunks.append(delta_str)
+                                yield delta_str
                         return
                     except (TimeoutError, genai_errors.APIError) as exc:
-                        if emitted_any:
-                            raise
                         status_code = getattr(exc, "code", None)
+                        self._record_error_cooldown(model_name, exc)
+                        if emitted_chunks:
+                            if not self._is_retryable(exc):
+                                raise
+                            last_exc = exc
+                            logger.warning(
+                                "agent_gemini_stream_midstream_fallback",
+                                model=model_name,
+                                status_code=status_code,
+                                error_type=type(exc).__name__,
+                                emitted_chars=sum(len(c) for c in emitted_chunks),
+                            )
+                            active_prompt = self._build_continuation_prompt(
+                                user_prompt, emitted_chunks
+                            )
+                            break
                         if (
                             isinstance(exc, genai_errors.APIError)
                             and status_code == 400
@@ -301,12 +395,32 @@ class CloudAgentLLMClient:
                         raise
 
         if self._settings.openrouter_api_key:
-            async for delta in self._openrouter_stream_text(
-                system_prompt=system_prompt,
-                user_prompt=user_prompt,
-                max_output_tokens=max_output_tokens,
-            ):
-                yield delta
+            try:
+                async for delta in self._openrouter_stream_text(
+                    system_prompt=system_prompt,
+                    user_prompt=active_prompt,
+                    max_output_tokens=max_output_tokens,
+                ):
+                    emitted_chunks.append(delta)
+                    yield delta
+                return
+            except (TimeoutError, httpx.HTTPError) as exc:
+                if not emitted_chunks:
+                    raise
+                last_exc = exc
+                logger.warning(
+                    "agent_openrouter_stream_midstream_failed",
+                    error_type=type(exc).__name__,
+                    emitted_chars=sum(len(c) for c in emitted_chunks),
+                )
+
+        if emitted_chunks:
+            logger.warning(
+                "agent_llm_stream_partial_recovered",
+                error_type=type(last_exc).__name__ if last_exc else "UnknownError",
+                emitted_chars=sum(len(c) for c in emitted_chunks),
+            )
+            yield "\n\n*(Stream interrupted by temporary upstream overload.)*"
             return
 
         if last_exc is not None:

@@ -1,10 +1,17 @@
 """Lifecycle management for LangGraph AsyncPostgresSaver in NeonDB."""
 
+from typing import Any
+from uuid import UUID
+
+from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
 from app.core.config import Settings, get_settings
+from app.core.logging import get_logger
+
+logger = get_logger(__name__)
 
 _pool: AsyncConnectionPool | None = None
 _saver: AsyncPostgresSaver | None = None
@@ -43,3 +50,21 @@ async def close_checkpointer() -> None:
         await _pool.close()
         _pool = None
         _saver = None
+
+
+async def purge_checkpointer_threads(
+    checkpointer: BaseCheckpointSaver[Any] | None,
+    thread_ids: list[UUID],
+) -> None:
+    """Best-effort deletion of LangGraph checkpoints for ended/reset conversation threads."""
+    if checkpointer is None or not thread_ids:
+        return
+    for thread_id in thread_ids:
+        try:
+            await checkpointer.adelete_thread(str(thread_id))
+        except Exception as exc:
+            logger.warning(
+                "chat_checkpoint_purge_failed",
+                thread_id=str(thread_id),
+                error_type=type(exc).__name__,
+            )

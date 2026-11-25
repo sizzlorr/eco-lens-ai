@@ -17,6 +17,31 @@ import {
 } from "../types/schemas";
 
 const API_BASE = "/api/v1";
+const TAB_SESSION_KEY = "ecolens_tab_session";
+
+export function hasTabSession(): boolean {
+  try {
+    return window.sessionStorage.getItem(TAB_SESSION_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function markTabSession(): void {
+  try {
+    window.sessionStorage.setItem(TAB_SESSION_KEY, "1");
+  } catch {
+    // Ignore storage unavailability in restricted contexts.
+  }
+}
+
+export function clearTabSession(): void {
+  try {
+    window.sessionStorage.removeItem(TAB_SESSION_KEY);
+  } catch {
+    // Ignore storage unavailability in restricted contexts.
+  }
+}
 
 // Keep short-lived JWT access token strictly in memory (never localStorage/sessionStorage).
 let inMemoryAccessToken: string | null = null;

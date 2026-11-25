@@ -10,6 +10,7 @@ from google.genai import errors as genai_errors
 
 from app.agent.chart_builder import build_chart_spec_from_lca
 from app.agent.citations import align_and_filter_citations, build_numbered_source_context
+from app.agent.graph import _SummaryOutput
 from app.agent.guardrails import (
     detect_prompt_injection,
     validate_chat_input,
@@ -17,6 +18,7 @@ from app.agent.guardrails import (
 )
 from app.agent.llm import (
     CloudAgentLLMClient,
+    clear_gemini_cooldowns,
     extract_json_payload,
     supports_thinking_budget_zero,
 )
@@ -31,9 +33,18 @@ from app.agent.schemas import IntentClassification, RelevanceGrade
 from app.core.config import Settings
 
 
+@pytest.fixture(autouse=True)
+def _reset_llm_cooldowns() -> Any:
+    clear_gemini_cooldowns()
+    yield
+    clear_gemini_cooldowns()
+
+
 def test_gemini_structured_output_schemas_have_no_exclusive_bounds() -> None:
     assert genai_transformers.t_schema(None, IntentClassification) is not None
     assert genai_transformers.t_schema(None, RelevanceGrade) is not None
+    assert genai_transformers.t_schema(None, _SummaryOutput) is not None
+    assert _SummaryOutput.model_validate({"running_summary": "Condensed"}).summary == "Condensed"
 
 
 def test_memory_sliding_window_budgets_and_summary_trigger() -> None:
@@ -98,6 +109,13 @@ def test_citations_alignment_strips_hallucinated_indices() -> None:
     assert "[99]" not in cleaned
     assert "[1]" in cleaned and "[2]" in cleaned
     assert [c.index for c in aligned] == [1, 2]
+
+    grouped_cleaned, grouped_aligned = align_and_filter_citations(
+        "Grouped citations [1, 99, 2].",
+        candidates,
+    )
+    assert grouped_cleaned == "Grouped citations [1][2]."
+    assert [c.index for c in grouped_aligned] == [1, 2]
 
 
 def test_chart_builder_variants() -> None:
@@ -305,3 +323,205 @@ def test_cloud_llm_stream_cascade_omits_thinking_on_lite(
     assert recorded_calls[0][0] == "gemini-3.6-flash"
     assert recorded_calls[0][1] is not None and recorded_calls[0][1].thinking_budget == 0
     assert recorded_calls[1] == ("gemini-3.5-flash-lite", None)
+
+
+def test_cloud_llm_prefer_fast_uses_lite_first_and_429_cooldown_skips_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_models: list[str] = []
+
+    class _FakeModels:
+        async def generate_content(self, *, model: str, contents: str, config: Any) -> Any:
+            recorded_models.append(model)
+            if model == "gemini-3.6-flash":
+                raise genai_errors.ClientError(
+                    429,
+                    {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}},
+                )
+            return SimpleNamespace(
+                parsed=RelevanceGrade(
+                    grade="sufficient",
+                    reasoning="Complete coverage.",
+                    refined_query="",
+                )
+            )
+
+    class _FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.aio = SimpleNamespace(models=_FakeModels())
+
+    monkeypatch.setattr("app.agent.llm.genai.Client", _FakeClient)
+
+    client = CloudAgentLLMClient(
+        Settings(
+            gemini_api_key="test-key",
+            openrouter_api_key="",
+            gemini_model="gemini-3.6-flash",
+            gemini_fallback_models=["gemini-3.5-flash", "gemini-3.5-flash-lite"],
+        ),
+        rate_limit_cooldown_seconds=60.0,
+    )
+
+    fast_grade = asyncio.run(
+        client.generate_structured(
+            system_prompt="Classify",
+            user_prompt="Query",
+            response_model=RelevanceGrade,
+            prefer_fast=True,
+        )
+    )
+    assert fast_grade.grade == "sufficient"
+    assert recorded_models == ["gemini-3.5-flash-lite"]
+
+    recorded_models.clear()
+    primary_grade = asyncio.run(
+        client.generate_structured(
+            system_prompt="Grade",
+            user_prompt="Query",
+            response_model=RelevanceGrade,
+            prefer_fast=False,
+        )
+    )
+    assert primary_grade.grade == "sufficient"
+    assert recorded_models == ["gemini-3.6-flash", "gemini-3.5-flash"]
+
+    recorded_models.clear()
+    second_grade = asyncio.run(
+        client.generate_structured(
+            system_prompt="Grade",
+            user_prompt="Query",
+            response_model=RelevanceGrade,
+            prefer_fast=False,
+        )
+    )
+    assert second_grade.grade == "sufficient"
+    assert recorded_models == ["gemini-3.5-flash"]
+
+
+def test_should_compress_summary_runs_periodically_once_summary_exists() -> None:
+    def _msgs(n: int) -> list[dict[str, Any]]:
+        return [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"Turn {i}"}
+            for i in range(n)
+        ]
+
+    assert should_compress_summary(_msgs(10), running_summary="") is True
+    assert should_compress_summary(_msgs(12), running_summary="Earlier turns summary.") is False
+    assert should_compress_summary(_msgs(14), running_summary="Earlier turns summary.") is True
+    assert should_compress_summary(_msgs(16), running_summary="Earlier turns summary.") is False
+    assert should_compress_summary(_msgs(18), running_summary="Earlier turns summary.") is True
+
+
+def test_cloud_llm_stream_midstream_503_continues_on_fallback_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_calls: list[tuple[str, str]] = []
+
+    class _FakeModels:
+        async def generate_content_stream(self, *, model: str, contents: str, config: Any) -> Any:
+            del config
+            recorded_calls.append((model, contents))
+            if model == "gemini-3.6-flash":
+
+                async def _primary_chunks() -> Any:
+                    yield SimpleNamespace(text="iPhone 17 emits 55 kg CO2e. ")
+                    raise genai_errors.ServerError(
+                        503,
+                        {
+                            "error": {
+                                "code": 503,
+                                "message": "high demand",
+                                "status": "UNAVAILABLE",
+                            }
+                        },
+                    )
+
+                return _primary_chunks()
+
+            async def _fallback_chunks() -> Any:
+                yield SimpleNamespace(text="Packaging is 100% fiber-based.")
+
+            return _fallback_chunks()
+
+    class _FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.aio = SimpleNamespace(models=_FakeModels())
+
+    monkeypatch.setattr("app.agent.llm.genai.Client", _FakeClient)
+
+    client = CloudAgentLLMClient(
+        Settings(
+            gemini_api_key="test-key",
+            openrouter_api_key="",
+            gemini_model="gemini-3.6-flash",
+            gemini_fallback_models=["gemini-3.5-flash-lite"],
+        )
+    )
+
+    async def _collect() -> list[str]:
+        return [
+            chunk
+            async for chunk in client.stream_text(
+                system_prompt="Answer concisely",
+                user_prompt="Tell me about iPhone 17.",
+            )
+        ]
+
+    chunks = asyncio.run(_collect())
+    assert chunks == ["iPhone 17 emits 55 kg CO2e. ", "Packaging is 100% fiber-based."]
+    assert len(recorded_calls) == 2
+    assert recorded_calls[0][0] == "gemini-3.6-flash"
+    assert recorded_calls[1][0] == "gemini-3.5-flash-lite"
+    assert "iPhone 17 emits 55 kg CO2e. " in recorded_calls[1][1]
+
+    recorded_calls.clear()
+    next_chunks = asyncio.run(_collect())
+    assert next_chunks == ["Packaging is 100% fiber-based."]
+    assert [m for m, _ in recorded_calls] == ["gemini-3.5-flash-lite"]
+
+
+def test_cloud_llm_stream_midstream_503_recovers_gracefully_when_no_fallback_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeModels:
+        async def generate_content_stream(self, *, model: str, contents: str, config: Any) -> Any:
+            del model, contents, config
+
+            async def _failing_chunks() -> Any:
+                yield SimpleNamespace(text="Partial answer. ")
+                raise genai_errors.ServerError(
+                    503,
+                    {"error": {"code": 503, "message": "high demand", "status": "UNAVAILABLE"}},
+                )
+
+            return _failing_chunks()
+
+    class _FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.aio = SimpleNamespace(models=_FakeModels())
+
+    monkeypatch.setattr("app.agent.llm.genai.Client", _FakeClient)
+
+    client = CloudAgentLLMClient(
+        Settings(
+            gemini_api_key="test-key",
+            openrouter_api_key="",
+            gemini_model="gemini-3.6-flash",
+            gemini_fallback_models=[],
+        )
+    )
+
+    async def _collect() -> list[str]:
+        return [
+            chunk
+            async for chunk in client.stream_text(
+                system_prompt="Answer concisely",
+                user_prompt="Tell me about iPhone 17.",
+            )
+        ]
+
+    chunks = asyncio.run(_collect())
+    assert chunks == [
+        "Partial answer. ",
+        "\n\n*(Stream interrupted by temporary upstream overload.)*",
+    ]

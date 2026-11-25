@@ -10,7 +10,7 @@ from langgraph.checkpoint.base import BaseCheckpointSaver
 from langgraph.config import get_stream_writer
 from langgraph.graph import END, StateGraph
 from langgraph.graph.state import CompiledStateGraph
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.agent.chart_builder import build_chart_spec_from_lca
@@ -49,6 +49,17 @@ logger = get_logger(__name__)
 
 class _SummaryOutput(BaseModel):
     summary: str
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_fallback_keys(cls, data: Any) -> Any:
+        if isinstance(data, str):
+            return {"summary": data}
+        if isinstance(data, dict) and "summary" not in data:
+            for alt_key in ("running_summary", "text", "content"):
+                if alt_key in data:
+                    return {"summary": str(data[alt_key])}
+        return data
 
 
 @dataclass(slots=True)
@@ -153,6 +164,7 @@ def build_agent_graph(
             user_prompt=prompt_body,
             response_model=IntentClassification,
             max_output_tokens=1024,
+            prefer_fast=True,
         )
 
         # Keep only canonical model names if DB list is populated.
@@ -294,6 +306,7 @@ def build_agent_graph(
                 user_prompt=user_prompt,
                 response_model=RelevanceGrade,
                 max_output_tokens=1024,
+                prefer_fast=True,
             )
             grade_value = grade_res.grade
             if grade_value == "rewrite" and not can_rewrite:
@@ -459,18 +472,34 @@ def build_agent_graph(
         )
         tools_context = "\n\n".join(str(t.get("content", "")) for t in budgeted_tools)
         degraded = state.get("degraded_notice")
+        chart_spec = state.get("chart_spec")
 
+        chart_instruction = (
+            " An interactive visual chart is already rendered below your message in the UI. "
+            "Do NOT draw ASCII/text charts, Unicode bar charts, Mermaid diagrams, or chart "
+            "JSON/code blocks—provide only a concise grounded narrative takeaway with "
+            "inline citations."
+            if chart_spec
+            else ""
+        )
         system_prompt = (
             "You are EcoLensAI, an Apple Product Environmental Reports (PER) Sustainability & LCA "
             "Copilot. Answer accurately and concisely using ONLY the grounded sources and "
             "structured LCA metrics provided below. Cite retrieved PER chunks inline using "
             "numbered markers like [1], [2]. Never invent numbers or citations. Render clean "
             "Markdown and allow only https:// links if linking externally."
+            f"{chart_instruction}"
         )
         prompt_parts = [
             f"Conversation history:\n{history_text or '(new session)'}",
             f"Grounded Apple PER sources:\n{source_context or '(none retrieved)'}",
         ]
+        if chart_spec:
+            prompt_parts.append(
+                "Attached UI chart (already rendered visually—do not draw a text/ASCII chart): "
+                f"{chart_spec.get('title')} ({chart_spec.get('chart_type')}, "
+                f"unit: {chart_spec.get('unit')})."
+            )
         if tools_context:
             prompt_parts.append(f"External live tool context:\n{tools_context}")
         if degraded:
@@ -525,7 +554,7 @@ def build_agent_graph(
         ]
 
         running_summary = state.get("running_summary", "")
-        if should_compress_summary(updated_messages):
+        if should_compress_summary(updated_messages, running_summary=running_summary):
             older_text = "\n".join(
                 f"{str(m.get('role')).upper()}: {str(m.get('content', ''))[:400]}"
                 for m in updated_messages[:-6]
@@ -535,11 +564,13 @@ def build_agent_graph(
                     sum_res = await deps.llm.generate_structured(
                         system_prompt=(
                             "Compress earlier conversation turns into a concise <=250 token "
-                            "factual summary preserving iPhone models, storage tiers, and metrics."
+                            "factual summary preserving iPhone models, storage tiers, and metrics. "
+                            'Return JSON with a single key "summary".'
                         ),
                         user_prompt=f"Previous summary:\n{running_summary}\n\nTurns:\n{older_text}",
                         response_model=_SummaryOutput,
                         max_output_tokens=512,
+                        prefer_fast=True,
                     )
                     running_summary = sum_res.summary.strip()
                 except Exception as exc:

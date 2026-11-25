@@ -181,6 +181,7 @@ class InMemoryAsyncSession:
             return sorted(self.audit_logs, key=lambda a: a.timestamp, reverse=True)[:50]
 
         if entity is ChatSession:
+            sql_text_cs = str(statement)
             rows_cs = list(self.chat_sessions)
             if "thread_id_1" in params:
                 rows_cs = [c for c in rows_cs if c.thread_id == params["thread_id_1"]]
@@ -188,6 +189,10 @@ class InMemoryAsyncSession:
                 rows_cs = [c for c in rows_cs if c.user_id == params["user_id_1"]]
             if "is_active_1" in params:
                 rows_cs = [c for c in rows_cs if c.is_active == params["is_active_1"]]
+            if "is_active IS true" in sql_text_cs:
+                rows_cs = [c for c in rows_cs if c.is_active]
+            elif "is_active IS false" in sql_text_cs:
+                rows_cs = [c for c in rows_cs if not c.is_active]
             return sorted(rows_cs, key=lambda c: c.updated_at, reverse=True)
 
         return []

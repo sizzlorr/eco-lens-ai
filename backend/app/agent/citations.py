@@ -5,7 +5,7 @@ from typing import Any
 
 from app.agent.schemas import CitationItem
 
-_CITATION_MARKER_RE = re.compile(r"\[(\d+)\]")
+_CITATION_MARKER_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\]")
 
 
 def build_numbered_source_context(
@@ -62,12 +62,18 @@ def align_and_filter_citations(
     referenced_order: list[int] = []
 
     def _replace(match: re.Match[str]) -> str:
-        idx = int(match.group(1))
-        if idx not in by_index:
+        raw_indices = [int(part.strip()) for part in match.group(1).split(",")]
+        valid_indices: list[int] = []
+        for idx in raw_indices:
+            if idx not in by_index:
+                continue
+            if idx not in valid_indices:
+                valid_indices.append(idx)
+            if idx not in referenced_order:
+                referenced_order.append(idx)
+        if not valid_indices:
             return ""
-        if idx not in referenced_order:
-            referenced_order.append(idx)
-        return f"[{idx}]"
+        return "".join(f"[{idx}]" for idx in valid_indices)
 
     cleaned = _CITATION_MARKER_RE.sub(_replace, response_text)
     cleaned = re.sub(r"[ \t]{2,}", " ", cleaned).strip()

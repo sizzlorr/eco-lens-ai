@@ -102,3 +102,15 @@ Tracks notable runtime, build, and integration errors encountered during develop
   - Added `_can_execute_another_rewrite` in `backend/app/agent/graph.py` to enforce the remaining LangGraph superstep budget strictly below `langgraph_recursion_limit` (taking `needs_external_tool` and `needs_chart` tail steps into account) and added a step-budget guard on `_route_after_tools`.
   - Updated `classify_intent` to include `state["rewritten_query"]` and `state["metadata_filters"]` on rewrite passes, updated `grade_relevance` prompts/routing, and aligned default `max_query_rewrites` to `1` in `config.py` and `.env.example`.
   - Added regression tests `test_repeated_rewrites_respect_recursion_limit_budget_without_error` and `test_hybrid_chart_rewrite_does_not_exceed_recursion_limit_10` in `backend/tests/test_agent_graph_and_sse.py`.
+
+---
+
+## 8. Mid-stream Gemini `503 UNAVAILABLE` during continuation hops aborts SSE chat
+
+- **Date / Component:** 2026-11-25 — `backend/app/agent/llm.py`
+- **Problem:** Live SSE chat failed in `generate_response` with `google.genai.errors.ServerError: 503 UNAVAILABLE` (`This model is currently experiencing high demand`) raised inside `google.genai.models._generate_content_stream_with_continuation`.
+- **Root Cause:** After `generate_content_stream` yielded initial text chunks (`emitted_any = True`), a continuation hop returned `503 UNAVAILABLE`. Because `CloudAgentLLMClient.stream_text` blindly re-raised whenever `emitted_any` was `True`, it aborted the SSE stream instead of continuing on the next fallback Gemini model or OpenRouter.
+- **Fix & Prevention:**
+  - Updated `CloudAgentLLMClient.stream_text` in `backend/app/agent/llm.py` to treat retryable mid-stream failures (`429`/`5xx`/`TimeoutError`) as recoverable by passing `<already_streamed>` continuation context to remaining Gemini fallback models or OpenRouter, and cleanly finalizing partial responses if all upstreams fail.
+  - Added a `15s` `SERVICE_UNAVAILABLE_COOLDOWN_SECONDS` cooldown for `503` models alongside the `60s` `429` cooldown.
+  - Added regression tests `test_cloud_llm_stream_midstream_503_continues_on_fallback_model` and `test_cloud_llm_stream_midstream_503_recovers_gracefully_when_no_fallback_succeeds` in `backend/tests/test_agent_memory_and_citations.py`.

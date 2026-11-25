@@ -45,12 +45,26 @@ function Workspace() {
 
   useEffect(() => {
     if (!user) {
+      setThreadId(null);
+      setMessages([]);
+      setStreamingText("");
+      setStreamingError(null);
+      setContextUsage(null);
+      setGraphSnapshot(createInitialGraphSnapshot());
+      setDrawerOpen(false);
+      setDrawerCitations([]);
+      setHighlightedCitation(null);
       return;
     }
     let active = true;
+    const isExistingTab = api.hasTabSession();
+    api.markTabSession();
     (async () => {
       try {
-        const session = await api.getActiveSession();
+        // Fresh browser tabs start a clean conversation session and purge prior checkpoints.
+        const session = isExistingTab
+          ? await api.getActiveSession()
+          : await api.resetActiveSession();
         if (active) {
           setThreadId(session.thread_id);
           setMessages(session.messages);
@@ -125,17 +139,31 @@ function Workspace() {
             if (!isLangGraphNodeId(nodeName)) {
               return;
             }
-            setGraphSnapshot((prev) => ({
-              ...prev,
-              activeNodeId: nodeName,
-              nodes: {
-                ...prev.nodes,
-                [nodeName]: {
-                  ...prev.nodes[nodeName],
-                  status: nodeName === "execute_tools" ? "tool_calling" : "active",
+            setGraphSnapshot((prev) => {
+              const sourceNode = prev.lastCompletedNodeId;
+              const edgeKey =
+                sourceNode && sourceNode !== nodeName ? `${sourceNode}->${nodeName}` : null;
+              const nextTraversed =
+                edgeKey && !prev.traversedEdges.includes(edgeKey)
+                  ? [...prev.traversedEdges, edgeKey]
+                  : prev.traversedEdges;
+              return {
+                ...prev,
+                activeNodeId: nodeName,
+                activeEdge:
+                  sourceNode && sourceNode !== nodeName
+                    ? { source: sourceNode, target: nodeName }
+                    : null,
+                traversedEdges: nextTraversed,
+                nodes: {
+                  ...prev.nodes,
+                  [nodeName]: {
+                    ...prev.nodes[nodeName],
+                    status: nodeName === "execute_tools" ? "tool_calling" : "active",
+                  },
                 },
-              },
-            }));
+              };
+            });
             break;
           }
           case "state_diff": {
@@ -173,6 +201,8 @@ function Workspace() {
             setGraphSnapshot((prev) => ({
               ...prev,
               activeNodeId: prev.activeNodeId === nodeName ? null : prev.activeNodeId,
+              lastCompletedNodeId: nodeName,
+              activeEdge: prev.activeEdge?.target === nodeName ? null : prev.activeEdge,
               nodes: {
                 ...prev.nodes,
                 [nodeName]: {
@@ -244,11 +274,12 @@ function Workspace() {
             setGraphSnapshot((prev) => {
               const failedNode = prev.activeNodeId;
               if (!failedNode) {
-                return prev;
+                return { ...prev, activeEdge: null };
               }
               return {
                 ...prev,
                 activeNodeId: null,
+                activeEdge: null,
                 nodes: {
                   ...prev.nodes,
                   [failedNode]: { ...prev.nodes[failedNode], status: "error" },

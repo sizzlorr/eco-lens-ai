@@ -13,6 +13,7 @@ TOTAL_TURN_BUDGET = MAX_HISTORY_TOKENS + MAX_RAG_TOKENS + MAX_TOOL_TOKENS + MAX_
 
 VERBATIM_WINDOW_MESSAGES = 6
 SUMMARY_TRIGGER_MESSAGES = 8
+SUMMARY_COMPRESSION_INTERVAL_MESSAGES = 4
 
 
 def select_history_window(
@@ -93,12 +94,16 @@ def trim_tools_to_budget(
 def should_compress_summary(
     messages: list[dict[str, Any]],
     *,
+    running_summary: str = "",
     trigger_messages: int = SUMMARY_TRIGGER_MESSAGES,
+    compression_interval: int = SUMMARY_COMPRESSION_INTERVAL_MESSAGES,
     max_history_tokens: int = MAX_HISTORY_TOKENS,
 ) -> bool:
-    """Return True when session history exceeds threshold and should update running_summary."""
+    """Return True when history crosses threshold or hits the periodic compression interval."""
     if len(messages) > trigger_messages:
-        return True
+        if not running_summary.strip():
+            return True
+        return (len(messages) - (trigger_messages + 2)) % compression_interval == 0
     total = sum(estimate_tokens(str(m.get("content", ""))) for m in messages)
     return total > max_history_tokens
 

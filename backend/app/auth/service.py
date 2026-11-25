@@ -13,7 +13,7 @@ from app.auth.jwt import (
 )
 from app.core.config import Settings
 from app.core.security import hash_ip, hash_password, verify_password
-from app.db.models import RefreshToken, User
+from app.db.models import ChatSession, RefreshToken, User
 from app.services.audit import record_audit_event
 
 
@@ -255,17 +255,33 @@ async def revoke_refresh_token(
     session: AsyncSession,
     *,
     raw_refresh_token: str | None,
-) -> None:
-    """Revoke a single refresh token on explicit logout."""
+) -> UUID | None:
+    """Revoke a single refresh token on explicit logout and return the owning user_id if found."""
     if not raw_refresh_token:
-        return
+        return None
     token_hash = hash_refresh_token(raw_refresh_token)
     token_row = await session.scalar(
         select(RefreshToken).where(RefreshToken.token_hash == token_hash)
     )
-    if token_row is not None and token_row.revoked_at is None:
+    if token_row is None:
+        return None
+    if token_row.revoked_at is None:
         token_row.revoked_at = datetime.now(UTC)
         await session.commit()
+    return token_row.user_id
+
+
+async def deactivate_user_chat_sessions(session: AsyncSession, *, user_id: UUID) -> list[UUID]:
+    """Deactivate all active chat sessions for a user and return their thread IDs."""
+    rows = (await session.scalars(select(ChatSession).where(ChatSession.user_id == user_id))).all()
+    active_thread_ids = [row.thread_id for row in rows if row.is_active]
+    if active_thread_ids:
+        await session.execute(
+            update(ChatSession)
+            .where(ChatSession.user_id == user_id, ChatSession.is_active.is_(True))
+            .values(is_active=False)
+        )
+    return active_thread_ids
 
 
 async def revoke_all_user_refresh_tokens(session: AsyncSession, *, user_id: UUID) -> None:
