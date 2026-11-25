@@ -144,13 +144,13 @@ export const GRAPH_NODE_META: Record<LangGraphNodeId, NodeMeta> = {
     title: "Generate Response",
     subtitle: "Grounded token stream",
     x: 240,
-    y: 710,
+    y: 745,
   },
   validate_and_finalize: {
     title: "Validate & Finalize",
     subtitle: "Citations & context budget",
     x: 240,
-    y: 840,
+    y: 875,
   },
 };
 

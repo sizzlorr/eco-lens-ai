@@ -197,7 +197,7 @@ function GlassGraphNode({ data }: NodeProps<GlassFlowNode>) {
           className="!h-2 !w-2 !border-0 !bg-amber-500/70"
         />
       )}
-      {(data.nodeId === "ecology_apis" || data.nodeId === "mcp_fetch") && (
+      {data.nodeId === "ecology_apis" && (
         <Handle
           id="to-chart"
           type="source"
@@ -250,8 +250,26 @@ function RewriteLoopEdge({
   );
 }
 
+function McpToChartEdge({ id, sourceX, sourceY, targetX, targetY, markerEnd, style }: EdgeProps) {
+  const r = 12;
+  const laneY = Math.max(sourceY + 24, targetY + 86);
+  const turnX = targetX - 24;
+  const path = [
+    `M ${sourceX} ${sourceY}`,
+    `L ${sourceX} ${laneY - r}`,
+    `Q ${sourceX} ${laneY} ${sourceX + r} ${laneY}`,
+    `L ${turnX - r} ${laneY}`,
+    `Q ${turnX} ${laneY} ${turnX} ${laneY - r}`,
+    `L ${turnX} ${targetY + r}`,
+    `Q ${turnX} ${targetY} ${turnX + r} ${targetY}`,
+    `L ${targetX} ${targetY}`,
+  ].join(" ");
+
+  return <BaseEdge id={id} path={path} markerEnd={markerEnd} style={style} />;
+}
+
 const NODE_TYPES = { glassNode: GlassGraphNode };
-const EDGE_TYPES = { rewriteLoop: RewriteLoopEdge };
+const EDGE_TYPES = { rewriteLoop: RewriteLoopEdge, mcpToChart: McpToChartEdge };
 
 function buildInitialFlowNodes(
   snapshot: GraphSnapshot,
@@ -399,11 +417,6 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
       };
     };
 
-    const showMcpToChart =
-      (snapshot.activeEdge?.source === "mcp_fetch" &&
-        snapshot.activeEdge?.target === "build_chart_spec") ||
-      snapshot.traversedEdges.includes("mcp_fetch->build_chart_spec");
-
     const showToolsToGenerate =
       (snapshot.activeEdge?.source === "execute_tools" &&
         snapshot.activeEdge?.target === "generate_response") ||
@@ -429,6 +442,11 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
       makeEdge("e-tools-apis", "execute_tools", "ecology_apis", { label: "API" }),
       makeEdge("e-grade-chart", "grade_relevance", "build_chart_spec", { label: "Chart" }),
       makeEdge("e-grade-generate", "grade_relevance", "generate_response"),
+      makeEdge("e-mcp-chart", "mcp_fetch", "build_chart_spec", {
+        sourceHandle: "bottom",
+        targetHandle: "from-tools",
+        type: "mcpToChart",
+      }),
       makeEdge("e-apis-chart", "ecology_apis", "build_chart_spec", {
         sourceHandle: "to-chart",
         targetHandle: "from-tools",
@@ -439,14 +457,6 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
       makeEdge("e-generate-finalize", "generate_response", "validate_and_finalize"),
     ];
 
-    if (showMcpToChart) {
-      baseEdges.push(
-        makeEdge("e-mcp-chart", "mcp_fetch", "build_chart_spec", {
-          sourceHandle: "to-chart",
-          targetHandle: "from-tools",
-        })
-      );
-    }
     if (showToolsToGenerate) {
       baseEdges.push(makeEdge("e-tools-generate", "execute_tools", "generate_response"));
     }
