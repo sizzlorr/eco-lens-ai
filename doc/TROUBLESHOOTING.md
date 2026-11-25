@@ -78,3 +78,27 @@ Tracks notable runtime, build, and integration errors encountered during develop
   - Set `thinking_config=genai_types.ThinkingConfig(thinking_budget=0)` on Gemini structured and streaming calls in `backend/app/agent/llm.py` and `backend/app/ingestion/extractor.py` (cutting `grade_relevance` latency from ~8s to ~2.3s with `FinishReason.STOP`).
   - Raised structured `max_output_tokens` in `backend/app/agent/graph.py` (`1024` for `classify_intent` and `grade_relevance`, `512` for rolling summary) and added `extract_json_payload` fence stripping.
   - Added unit test coverage for `extract_json_payload` in `backend/tests/test_agent_memory_and_citations.py`.
+
+---
+
+## 6. Gemini `gemini-3.5-flash-lite` rejects `ThinkingConfig(thinking_budget=0)` with `400 INVALID_ARGUMENT`
+
+- **Date / Component:** 2026-11-25 — `backend/app/agent/llm.py`, `backend/app/ingestion/extractor.py`
+- **Problem:** Live SSE chat failed during `grade_relevance` on `POST https://generativelanguage.googleapis.com/v1/models/gemini-3.5-flash-lite:generateContent "HTTP/1.1 400 Bad Request"` (`google.genai.errors.ClientError: 400 INVALID_ARGUMENT`).
+- **Root Cause:** Free-tier `429 RESOURCE_EXHAUSTED` on `gemini-3.6-flash` and `gemini-3.5-flash` caused `CloudAgentLLMClient` to cascade to `gemini-3.5-flash-lite`, reusing the same `GenerateContentConfig(thinking_config=ThinkingConfig(thinking_budget=0))`. Flash-Lite models do not support `thinking_budget=0` and reject it with `400 INVALID_ARGUMENT`. Because `400` was treated as non-retryable, the SSE stream aborted instead of omitting `thinking_config` or falling back.
+- **Fix & Prevention:**
+  - Added `supports_thinking_budget_zero(model_name)` in `backend/app/agent/llm.py` and moved `GenerateContentConfig` construction inside the per-model loop in both `llm.py` (`generate_structured`, `stream_text`) and `extractor.py` (`_extract_with_gemini`), omitting `thinking_config` on `*-lite` models.
+  - Added single-retry without `thinking_config` plus candidate/OpenRouter fallback when a Gemini model returns HTTP `400` while `thinking_config` is set.
+  - Added unit regression tests in `backend/tests/test_agent_memory_and_citations.py` verifying Flash-Lite omission and `400` retry/cascade behavior.
+
+---
+
+## 7. `GraphRecursionError: Recursion limit of 10 reached` during query-rewrite loops
+
+- **Date / Component:** 2026-11-25 — `backend/app/agent/graph.py`, `backend/app/core/config.py`, `.env.example`
+- **Problem:** Live SSE chat raised `langgraph.errors.GraphRecursionError: Recursion limit of 10 reached without hitting a stop condition` (`chat_sse_stream_error`) when the relevance grader requested repeated query rewrites.
+- **Root Cause:** In LangGraph, `recursion_limit=10` allows at most 9 node executions before raising `GraphRecursionError`. Because each rewrite cycles through 3 nodes (`classify_intent → retrieve_context → grade_relevance`), configuring `max_query_rewrites=2` caused 2 rewrites to consume 9 steps before `generate_response` (step 10) and `validate_and_finalize` (step 11), and even 1 rewrite on a `hybrid + chart` path consumed 10 steps (`3 + 3 + 4 = 10`). Additionally, `classify_intent` ignored the grader's `rewritten_query` refinement hint on rewrite passes.
+- **Fix & Prevention:**
+  - Added `_can_execute_another_rewrite` in `backend/app/agent/graph.py` to enforce the remaining LangGraph superstep budget strictly below `langgraph_recursion_limit` (taking `needs_external_tool` and `needs_chart` tail steps into account) and added a step-budget guard on `_route_after_tools`.
+  - Updated `classify_intent` to include `state["rewritten_query"]` and `state["metadata_filters"]` on rewrite passes, updated `grade_relevance` prompts/routing, and aligned default `max_query_rewrites` to `1` in `config.py` and `.env.example`.
+  - Added regression tests `test_repeated_rewrites_respect_recursion_limit_budget_without_error` and `test_hybrid_chart_rewrite_does_not_exceed_recursion_limit_10` in `backend/tests/test_agent_graph_and_sse.py`.

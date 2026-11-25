@@ -12,7 +12,7 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
-from app.agent.llm import extract_json_payload
+from app.agent.llm import extract_json_payload, supports_thinking_budget_zero
 from app.core.config import Settings
 from app.core.logging import get_logger
 from app.ingestion.schemas import (
@@ -94,6 +94,7 @@ class GeminiNativePdfExtractor:
                 except (TimeoutError, genai_errors.APIError) as exc:
                     status_code = getattr(exc, "code", None)
                     is_retryable = isinstance(exc, TimeoutError) or status_code in (
+                        400,
                         429,
                         500,
                         502,
@@ -131,28 +132,44 @@ class GeminiNativePdfExtractor:
         self, raw_bytes: bytes, *, model_name: str
     ) -> ExtractedPerDocument:
         client = genai.Client(api_key=self._settings.gemini_api_key)
-        config = genai_types.GenerateContentConfig(
-            response_mime_type="application/json",
-            response_schema=ExtractedPerDocument,
-            temperature=0.0,
-            thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
-        )
         pdf_part = genai_types.Part.from_bytes(data=raw_bytes, mime_type="application/pdf")
         prompt_part = genai_types.Part.from_text(text=_EXTRACTION_PROMPT)
         content = genai_types.Content(role="user", parts=[pdf_part, prompt_part])
-        response = await asyncio.wait_for(
-            client.aio.models.generate_content(
-                model=model_name,
-                contents=[content],
-                config=config,
-            ),
-            timeout=self._settings.llm_timeout_seconds,
-        )
-        parsed = getattr(response, "parsed", None)
-        if isinstance(parsed, ExtractedPerDocument):
-            return parsed
-        text = getattr(response, "text", None) or ""
-        return ExtractedPerDocument.model_validate_json(extract_json_payload(text))
+        thinking_attempts = [True, False] if supports_thinking_budget_zero(model_name) else [False]
+        for attempt_idx, use_thinking in enumerate(thinking_attempts):
+            config = genai_types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_schema=ExtractedPerDocument,
+                temperature=0.0,
+                thinking_config=(
+                    genai_types.ThinkingConfig(thinking_budget=0) if use_thinking else None
+                ),
+            )
+            try:
+                response = await asyncio.wait_for(
+                    client.aio.models.generate_content(
+                        model=model_name,
+                        contents=[content],
+                        config=config,
+                    ),
+                    timeout=self._settings.llm_timeout_seconds,
+                )
+                parsed = getattr(response, "parsed", None)
+                if isinstance(parsed, ExtractedPerDocument):
+                    return parsed
+                text = getattr(response, "text", None) or ""
+                return ExtractedPerDocument.model_validate_json(extract_json_payload(text))
+            except genai_errors.APIError as exc:
+                status_code = getattr(exc, "code", None)
+                if status_code == 400 and use_thinking and attempt_idx + 1 < len(thinking_attempts):
+                    logger.warning(
+                        "gemini_extraction_retry_without_thinking",
+                        model=model_name,
+                        status_code=status_code,
+                    )
+                    continue
+                raise
+        raise RuntimeError(f"Gemini extraction exhausted thinking attempts for {model_name}")
 
     async def _extract_with_openrouter(self, track_a: list[TrackAPage]) -> ExtractedPerDocument:
         combined_pages = "\n\n".join(

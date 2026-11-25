@@ -1,6 +1,12 @@
 """Unit tests for agent memory budgets, citations, chart specs, guardrails, and schemas."""
 
+import asyncio
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
 from google.genai import _transformers as genai_transformers
+from google.genai import errors as genai_errors
 
 from app.agent.chart_builder import build_chart_spec_from_lca
 from app.agent.citations import align_and_filter_citations, build_numbered_source_context
@@ -9,7 +15,11 @@ from app.agent.guardrails import (
     validate_chat_input,
     wrap_untrusted_content,
 )
-from app.agent.llm import extract_json_payload
+from app.agent.llm import (
+    CloudAgentLLMClient,
+    extract_json_payload,
+    supports_thinking_budget_zero,
+)
 from app.agent.memory import (
     MAX_RAG_TOKENS,
     compute_context_usage,
@@ -18,6 +28,7 @@ from app.agent.memory import (
     trim_chunks_to_budget,
 )
 from app.agent.schemas import IntentClassification, RelevanceGrade
+from app.core.config import Settings
 
 
 def test_gemini_structured_output_schemas_have_no_exclusive_bounds() -> None:
@@ -153,3 +164,144 @@ def test_extract_json_payload_handles_fences_and_prose() -> None:
 
     prose = 'Output -> {"grade": "rewrite", "refined_query": "iPhone 17"} done.'
     assert extract_json_payload(prose) == '{"grade": "rewrite", "refined_query": "iPhone 17"}'
+
+
+def test_supports_thinking_budget_zero_disables_for_lite_models() -> None:
+    assert supports_thinking_budget_zero("gemini-3.6-flash") is True
+    assert supports_thinking_budget_zero("gemini-3.5-flash") is True
+    assert supports_thinking_budget_zero("gemini-3.5-flash-lite") is False
+    assert supports_thinking_budget_zero("gemini-2.5-flash-lite") is False
+
+
+def test_cloud_llm_structured_cascade_omits_thinking_on_lite_and_retries_400(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_calls: list[tuple[str, Any]] = []
+
+    class _FakeModels:
+        def __init__(self, scenario: str) -> None:
+            self._scenario = scenario
+
+        async def generate_content(self, *, model: str, contents: str, config: Any) -> Any:
+            recorded_calls.append((model, config.thinking_config))
+            if self._scenario == "cascade_to_lite" and model == "gemini-3.6-flash":
+                raise genai_errors.ClientError(
+                    429,
+                    {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}},
+                )
+            if self._scenario == "retry_400" and config.thinking_config is not None:
+                raise genai_errors.ClientError(
+                    400,
+                    {"error": {"code": 400, "message": "invalid", "status": "INVALID_ARGUMENT"}},
+                )
+            return SimpleNamespace(
+                parsed=RelevanceGrade(
+                    grade="sufficient",
+                    reasoning="Contains carbon footprint row.",
+                    refined_query="",
+                )
+            )
+
+    def _patch_client(scenario: str) -> None:
+        recorded_calls.clear()
+
+        class _FakeClient:
+            def __init__(self, api_key: str) -> None:
+                self.aio = SimpleNamespace(models=_FakeModels(scenario))
+
+        monkeypatch.setattr("app.agent.llm.genai.Client", _FakeClient)
+
+    _patch_client("cascade_to_lite")
+    client = CloudAgentLLMClient(
+        Settings(
+            gemini_api_key="test-key",
+            openrouter_api_key="",
+            gemini_model="gemini-3.6-flash",
+            gemini_fallback_models=["gemini-3.5-flash-lite"],
+        )
+    )
+    grade = asyncio.run(
+        client.generate_structured(
+            system_prompt="Grade relevance",
+            user_prompt="Query",
+            response_model=RelevanceGrade,
+        )
+    )
+    assert grade.grade == "sufficient"
+    assert len(recorded_calls) == 2
+    assert recorded_calls[0][0] == "gemini-3.6-flash"
+    assert recorded_calls[0][1] is not None and recorded_calls[0][1].thinking_budget == 0
+    assert recorded_calls[1] == ("gemini-3.5-flash-lite", None)
+
+    _patch_client("retry_400")
+    retry_client = CloudAgentLLMClient(
+        Settings(
+            gemini_api_key="test-key",
+            openrouter_api_key="",
+            gemini_model="gemini-3.6-flash",
+            gemini_fallback_models=[],
+        )
+    )
+    retried = asyncio.run(
+        retry_client.generate_structured(
+            system_prompt="Grade relevance",
+            user_prompt="Query",
+            response_model=RelevanceGrade,
+        )
+    )
+    assert retried.grade == "sufficient"
+    assert len(recorded_calls) == 2
+    assert recorded_calls[0][0] == "gemini-3.6-flash" and recorded_calls[0][1] is not None
+    assert recorded_calls[1] == ("gemini-3.6-flash", None)
+
+
+def test_cloud_llm_stream_cascade_omits_thinking_on_lite(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_calls: list[tuple[str, Any]] = []
+
+    class _FakeModels:
+        async def generate_content_stream(self, *, model: str, contents: str, config: Any) -> Any:
+            recorded_calls.append((model, config.thinking_config))
+            if model == "gemini-3.6-flash":
+                raise genai_errors.ClientError(
+                    429,
+                    {"error": {"code": 429, "message": "quota", "status": "RESOURCE_EXHAUSTED"}},
+                )
+
+            async def _chunks() -> Any:
+                yield SimpleNamespace(text="Eco ")
+                yield SimpleNamespace(text="Answer")
+
+            return _chunks()
+
+    class _FakeClient:
+        def __init__(self, api_key: str) -> None:
+            self.aio = SimpleNamespace(models=_FakeModels())
+
+    monkeypatch.setattr("app.agent.llm.genai.Client", _FakeClient)
+
+    client = CloudAgentLLMClient(
+        Settings(
+            gemini_api_key="test-key",
+            openrouter_api_key="",
+            gemini_model="gemini-3.6-flash",
+            gemini_fallback_models=["gemini-3.5-flash-lite"],
+        )
+    )
+
+    async def _collect() -> list[str]:
+        return [
+            chunk
+            async for chunk in client.stream_text(
+                system_prompt="Answer concisely",
+                user_prompt="Hello",
+            )
+        ]
+
+    chunks = asyncio.run(_collect())
+    assert chunks == ["Eco ", "Answer"]
+    assert len(recorded_calls) == 2
+    assert recorded_calls[0][0] == "gemini-3.6-flash"
+    assert recorded_calls[0][1] is not None and recorded_calls[0][1].thinking_budget == 0
+    assert recorded_calls[1] == ("gemini-3.5-flash-lite", None)

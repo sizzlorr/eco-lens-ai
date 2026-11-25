@@ -15,7 +15,7 @@
 | Edge reverse proxy (Phase 5) | `nginxinc/nginx-unprivileged:alpine` (~15–20 MB RAM; `cloudflared` handles TLS) | Caddy (~35–45 MB RAM, simpler config) | Approved (`nginxinc/nginx-unprivileged:alpine`) |
 | Access token transport (Phases 2 & 4) | 15-min JWT in React memory (`Authorization: Bearer`) + `HttpOnly; Secure; SameSite=Lax` refresh cookie | Store both access & refresh tokens in `HttpOnly` cookies | Approved (15-min JWT in React memory + HttpOnly; Secure; SameSite=Lax refresh cookie) |
 | Frontend Node runtime | Upgrade local Node `v18.19.1` → Node 20 LTS before Phase 4 (or run inside Docker `node:20-alpine`) | Pin Vite 5 / ESLint versions for Node 18 | Approved (Node 22.22.3 via nvm) |
-| Local PDF storage & secrets | `.env.example` committed, `.env` gitignored, PDFs in `doc/pdf-storege/`, NeonDB `dev` & `prod` | — | Approved |
+| Local PDF storage & secrets | `.env.example` committed, `.env` gitignored, PDFs in `doc/pdf-storage/`, NeonDB `dev` & `prod` | — | Approved |
 
 ---
 

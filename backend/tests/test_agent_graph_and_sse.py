@@ -342,8 +342,18 @@ async def test_cross_model_comparison_emits_chart_spec_and_rewrite_terminates() 
     )
     retriever = _FakeRetriever(
         lca_rows=[
-            {"model_name": "iPhone 16", "storage_gb": 128, "total_co2e_kg": 56.0},
-            {"model_name": "iPhone 17", "storage_gb": 256, "total_co2e_kg": 54.0},
+            {
+                "model_name": "iPhone 16",
+                "release_year": 2024,
+                "storage_gb": 128,
+                "total_co2e_kg": 56.0,
+            },
+            {
+                "model_name": "iPhone 17",
+                "release_year": 2025,
+                "storage_gb": 256,
+                "total_co2e_kg": 54.0,
+            },
         ]
     )
     runtime = ChatRuntime(
@@ -485,3 +495,98 @@ async def test_prompt_injection_idor_and_midstream_error_sanitization() -> None:
         assert crash_events[-1][0] == "error"
         assert "SELECT" not in crash_resp.text
         assert "neon.tech" not in crash_resp.text
+
+
+async def test_repeated_rewrites_respect_recursion_limit_budget_without_error() -> None:
+    saver = MemorySaver()
+    llm = _FakeLLM(
+        grade_seq=[
+            RelevanceGrade(grade="rewrite", refined_query="broadened iPhone query"),
+        ],
+        tokens=["Best available footprint details [1]."],
+    )
+    runtime = ChatRuntime(
+        llm=llm,
+        retriever=_FakeRetriever(),
+        tool_runner=_FakeToolRunner(),
+        checkpointer=saver,
+    )
+    client, _db, token_a, _tb, _ua, _ub = _setup_chat_app(runtime)
+    async with client:
+        resp = await client.post(
+            "/api/v1/chat/stream",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"message": "Tell me about iPhone 16 footprint"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert events[-1][0] == "done"
+        assert not any(t == "error" for t, _ in events)
+
+        grade_diffs = [
+            d for t, d in events if t == "state_diff" and d.get("node") == "grade_relevance"
+        ]
+        assert len(grade_diffs) == 2
+        assert max(d["diff"]["rewrite_count"] for d in grade_diffs) == 1
+        assert any(t == "token" for t, _ in events)
+        assert any(t == "citations" for t, _ in events)
+
+
+async def test_hybrid_chart_rewrite_does_not_exceed_recursion_limit_10() -> None:
+    saver = MemorySaver()
+    llm = _FakeLLM(
+        intent_seq=[
+            IntentClassification(
+                intent="hybrid",
+                rewritten_query="Compare iPhone 16 vs 17 with live EU grid carbon",
+                filters=MetadataFilters(
+                    model_names=["iPhone 16", "iPhone 17"], metric_focus="total_co2e"
+                ),
+                needs_chart=True,
+                needs_external_tool=True,
+                external_tool_hint="eu_grid_renewables",
+                country_code="de",
+            )
+        ],
+        grade_seq=[
+            RelevanceGrade(grade="rewrite", refined_query="refined hybrid query"),
+            RelevanceGrade(grade="sufficient"),
+        ],
+        tokens=["Combined chart and live EU grid context [1]."],
+    )
+    retriever = _FakeRetriever(
+        lca_rows=[
+            {
+                "model_name": "iPhone 16",
+                "release_year": 2024,
+                "storage_gb": 128,
+                "total_co2e_kg": 56.0,
+            },
+            {
+                "model_name": "iPhone 17",
+                "release_year": 2025,
+                "storage_gb": 256,
+                "total_co2e_kg": 54.0,
+            },
+        ]
+    )
+    runtime = ChatRuntime(
+        llm=llm,
+        retriever=retriever,
+        tool_runner=_FakeToolRunner(),
+        checkpointer=saver,
+    )
+    client, _db, token_a, _tb, _ua, _ub = _setup_chat_app(runtime)
+    async with client:
+        resp = await client.post(
+            "/api/v1/chat/stream",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"message": "Compare iPhone 16 and 17 with current German renewable grid share"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert events[-1][0] == "done"
+        assert not any(t == "error" for t, _ in events)
+        assert any(t == "tool_result" for t, _ in events)
+        assert any(t == "chart_spec" for t, _ in events)
+        assert any(t == "token" for t, _ in events)

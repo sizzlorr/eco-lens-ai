@@ -18,7 +18,7 @@ On the primary Chat workspace, the **entire viewport (`100vw × 100vh`)** acts a
 
 ```text
 +-----------------------------------------------------------------------+
-|  [z-20] Floating Top Nav Pill (Brand | Chat/Admin | Context | Theme)  |
+|  [z-20] Floating Top Nav Pill (Brand | Chat/Admin | Context | Reset)   |
 +-----------------------------------------------------------------------+
 |                                |                                      |
 |  [z-10] Floating Liquid Glass  |   [z-0] Full-Page Live LangGraph     |
@@ -40,32 +40,32 @@ On the primary Chat workspace, the **entire viewport (`100vw × 100vh`)** acts a
    - Houses session messages, inline `[n]` citation badges, embedded Recharts visualizations, and a pinned floating composer dock at the bottom (`max 2,000 chars` counter + Stop/Send button).
    - **Admin Mode:** When an Admin switches to `/admin`, a centered `max-w-6xl` `glass-chrome` workspace floats cleanly over the ambient mesh canvas for PDF ingestion, document/LCA inspection, user RBAC management, and audit logs.
 3. **`z-20` Floating Top Nav Pill (`glass-pill`) & Drawers:**
-   - Top bar: EcoLensAI mark, `Chat` / `Admin` (admin-only) segmented pill, **Live Context Fill Indicator** pill (with hover/click token breakdown popover), **New Session** reset, Light/Dark mode toggle, and Logout.
+   - Top bar: EcoLensAI mark, `Chat` / `Admin` (admin-only) segmented pill, **Live Context Fill Indicator** pill (with hover/click token breakdown popover), **New Session** reset, and Logout.
    - **Sources Drawer (`glass-chrome`):** Slides in smoothly when clicking any `[1]`, `[2]` inline citation badge, displaying report title, iPhone model, release year, page number, section, verbatim quoted snippet, and `https://` source link.
    - **Node State-Diff Inspector (`glass-chrome`):** Compact floating card in the bottom-right corner showing the selected/active node's `latency_ms` and JSON `state_diff` payload.
 
 ---
 
-## 3. Color Palette & Theme Tokens (Light-First Apple PER + Dark Obsidian)
+## 3. Color Palette & Theme Tokens (Single Unified Theme)
 
-Light mode is the default (matching Apple Product Environmental Reports' bright porcelain + botanical eco feel), with a first-class Dark Obsidian mode toggled via `data-theme="dark"` on `<html>`. All text tokens meet **WCAG AA (`>= 4.5:1`)**.
+EcoLensAI uses one consistent, light Apple PER porcelain + botanical eco theme (no light/dark theme switcher). All text tokens meet **WCAG AA (`>= 4.5:1`)**.
 
-| Token | Light Mode (Default) | Dark Mode (`data-theme="dark"`) | Usage |
-| :--- | :--- | :--- | :--- |
-| `--bg-canvas` | `#F5F7F6` | `#0B0F10` | Base viewport background |
-| `--bg-mesh-a` | `rgba(16, 185, 129, 0.14)` | `rgba(16, 185, 129, 0.16)` | Ambient emerald radial glow |
-| `--bg-mesh-b` | `rgba(14, 165, 233, 0.10)` | `rgba(56, 189, 248, 0.12)` | Ambient sky/clean-energy glow |
-| `--glass-bg` | `rgba(255, 255, 255, 0.68)` | `rgba(22, 28, 30, 0.68)` | Floating chrome translucent fill |
-| `--glass-bg-pill` | `rgba(255, 255, 255, 0.78)` | `rgba(30, 38, 41, 0.78)` | Top nav & floating pill fills |
-| `--glass-border` | `rgba(255, 255, 255, 0.72)` | `rgba(255, 255, 255, 0.14)` | Hairline luminous outer border |
-| `--glass-specular` | `rgba(255, 255, 255, 0.90)` | `rgba(255, 255, 255, 0.24)` | Top inner Fresnel highlight |
-| `--surface-content` | `rgba(255, 255, 255, 0.92)` | `rgba(24, 30, 33, 0.92)` | Assistant cards, charts, tables (no blur) |
-| `--text-primary` | `#0F172A` | `#F1F5F9` | Headings, body prose |
-| `--text-secondary` | `#475569` | `#94A3B8` | Metadata, timestamps, axis labels |
-| `--accent-eco` | `#059669` | `#34D399` | Primary brand, completed nodes, citations |
-| `--accent-active` | `#0284C7` | `#38BDF8` | Active streaming node, focus rings |
-| `--accent-warn` | `#D97706` | `#FBBF24` | Query rewrite loop, 70–85% context fill |
-| `--accent-error` | `#DC2626` | `#F87171` | Blocked SSRF/errors, >85% context fill |
+| Token | Value | Usage |
+| :--- | :--- | :--- |
+| `--bg-canvas` | `#F5F7F6` | Base viewport background |
+| `--bg-mesh-a` | `rgba(16, 185, 129, 0.14)` | Ambient emerald radial glow |
+| `--bg-mesh-b` | `rgba(14, 165, 233, 0.10)` | Ambient sky/clean-energy glow |
+| `--glass-bg` | `rgba(255, 255, 255, 0.68)` | Floating chrome translucent fill |
+| `--glass-bg-pill` | `rgba(255, 255, 255, 0.78)` | Top nav & floating pill fills |
+| `--glass-border` | `rgba(255, 255, 255, 0.72)` | Hairline luminous outer border |
+| `--glass-specular` | `rgba(255, 255, 255, 0.90)` | Top inner Fresnel highlight |
+| `--surface-content` | `rgba(255, 255, 255, 0.92)` | Assistant cards, charts, tables (no blur) |
+| `--text-primary` | `#0F172A` | Headings, body prose |
+| `--text-secondary` | `#475569` | Metadata, timestamps, axis labels |
+| `--accent-eco` | `#059669` | Primary brand, completed nodes, citations |
+| `--accent-active` | `#0284C7` | Active streaming node, focus rings |
+| `--accent-warn` | `#D97706` | Query rewrite loop, 70–85% context fill |
+| `--accent-error` | `#DC2626` | Blocked SSRF/errors, >85% context fill |
 
 ---
 

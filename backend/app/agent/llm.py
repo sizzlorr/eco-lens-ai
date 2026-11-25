@@ -35,6 +35,11 @@ def extract_json_payload(raw_text: str) -> str:
     return stripped
 
 
+def supports_thinking_budget_zero(model_name: str) -> bool:
+    """Return False for Gemini Flash-Lite models that reject thinking_budget=0 with HTTP 400."""
+    return "lite" not in model_name.lower()
+
+
 class AgentLLMClient(Protocol):
     """Protocol for structured and streaming LLM generation inside LangGraph nodes."""
 
@@ -79,6 +84,43 @@ class CloudAgentLLMClient:
             return getattr(exc, "code", None) in _RETRYABLE_STATUS_CODES
         return False
 
+    @staticmethod
+    def _build_structured_config(
+        *,
+        system_prompt: str,
+        response_model: type[T],
+        max_output_tokens: int,
+        use_thinking_budget_zero: bool,
+    ) -> genai_types.GenerateContentConfig:
+        thinking_config = (
+            genai_types.ThinkingConfig(thinking_budget=0) if use_thinking_budget_zero else None
+        )
+        return genai_types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            response_mime_type="application/json",
+            response_schema=response_model,
+            max_output_tokens=max_output_tokens,
+            temperature=0.0,
+            thinking_config=thinking_config,
+        )
+
+    @staticmethod
+    def _build_stream_config(
+        *,
+        system_prompt: str,
+        max_output_tokens: int,
+        use_thinking_budget_zero: bool,
+    ) -> genai_types.GenerateContentConfig:
+        thinking_config = (
+            genai_types.ThinkingConfig(thinking_budget=0) if use_thinking_budget_zero else None
+        )
+        return genai_types.GenerateContentConfig(
+            system_instruction=system_prompt,
+            max_output_tokens=max_output_tokens,
+            temperature=0.2,
+            thinking_config=thinking_config,
+        )
+
     async def generate_structured(
         self,
         *,
@@ -90,39 +132,57 @@ class CloudAgentLLMClient:
         last_exc: Exception | None = None
         if self._settings.gemini_api_key:
             client = genai.Client(api_key=self._settings.gemini_api_key)
-            config = genai_types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                response_mime_type="application/json",
-                response_schema=response_model,
-                max_output_tokens=max_output_tokens,
-                temperature=0.0,
-                thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
-            )
             for model_name in self._candidate_gemini_models():
-                try:
-                    response = await asyncio.wait_for(
-                        client.aio.models.generate_content(
-                            model=model_name,
-                            contents=user_prompt,
-                            config=config,
-                        ),
-                        timeout=self._settings.llm_timeout_seconds,
+                thinking_attempts = (
+                    [True, False] if supports_thinking_budget_zero(model_name) else [False]
+                )
+                for attempt_idx, use_thinking in enumerate(thinking_attempts):
+                    config = self._build_structured_config(
+                        system_prompt=system_prompt,
+                        response_model=response_model,
+                        max_output_tokens=max_output_tokens,
+                        use_thinking_budget_zero=use_thinking,
                     )
-                    parsed = getattr(response, "parsed", None)
-                    if isinstance(parsed, response_model):
-                        return parsed
-                    raw_text = getattr(response, "text", None) or ""
-                    return response_model.model_validate_json(extract_json_payload(raw_text))
-                except (TimeoutError, genai_errors.APIError) as exc:
-                    if not self._is_retryable(exc):
+                    try:
+                        response = await asyncio.wait_for(
+                            client.aio.models.generate_content(
+                                model=model_name,
+                                contents=user_prompt,
+                                config=config,
+                            ),
+                            timeout=self._settings.llm_timeout_seconds,
+                        )
+                        parsed = getattr(response, "parsed", None)
+                        if isinstance(parsed, response_model):
+                            return parsed
+                        raw_text = getattr(response, "text", None) or ""
+                        return response_model.model_validate_json(extract_json_payload(raw_text))
+                    except (TimeoutError, genai_errors.APIError) as exc:
+                        status_code = getattr(exc, "code", None)
+                        if (
+                            isinstance(exc, genai_errors.APIError)
+                            and status_code == 400
+                            and use_thinking
+                            and attempt_idx + 1 < len(thinking_attempts)
+                        ):
+                            logger.warning(
+                                "agent_gemini_structured_retry_without_thinking",
+                                model=model_name,
+                                status_code=status_code,
+                            )
+                            continue
+                        if self._is_retryable(exc) or (
+                            isinstance(exc, genai_errors.APIError) and status_code == 400
+                        ):
+                            last_exc = exc
+                            logger.warning(
+                                "agent_gemini_structured_retry",
+                                model=model_name,
+                                status_code=status_code,
+                                error_type=type(exc).__name__,
+                            )
+                            break
                         raise
-                    last_exc = exc
-                    logger.warning(
-                        "agent_gemini_structured_retry",
-                        model=model_name,
-                        status_code=getattr(exc, "code", None),
-                        error_type=type(exc).__name__,
-                    )
 
         if self._settings.openrouter_api_key:
             return await self._openrouter_structured(
@@ -185,39 +245,60 @@ class CloudAgentLLMClient:
         last_exc: Exception | None = None
         if self._settings.gemini_api_key:
             client = genai.Client(api_key=self._settings.gemini_api_key)
-            config = genai_types.GenerateContentConfig(
-                system_instruction=system_prompt,
-                max_output_tokens=max_output_tokens,
-                temperature=0.2,
-                thinking_config=genai_types.ThinkingConfig(thinking_budget=0),
-            )
             for model_name in self._candidate_gemini_models():
-                emitted_any = False
-                try:
-                    stream = await asyncio.wait_for(
-                        client.aio.models.generate_content_stream(
-                            model=model_name,
-                            contents=user_prompt,
-                            config=config,
-                        ),
-                        timeout=self._settings.llm_timeout_seconds,
+                thinking_attempts = (
+                    [True, False] if supports_thinking_budget_zero(model_name) else [False]
+                )
+                for attempt_idx, use_thinking in enumerate(thinking_attempts):
+                    emitted_any = False
+                    config = self._build_stream_config(
+                        system_prompt=system_prompt,
+                        max_output_tokens=max_output_tokens,
+                        use_thinking_budget_zero=use_thinking,
                     )
-                    async for chunk in stream:
-                        text_delta = getattr(chunk, "text", None)
-                        if text_delta:
-                            emitted_any = True
-                            yield str(text_delta)
-                    return
-                except (TimeoutError, genai_errors.APIError) as exc:
-                    if emitted_any or not self._is_retryable(exc):
+                    try:
+                        stream = await asyncio.wait_for(
+                            client.aio.models.generate_content_stream(
+                                model=model_name,
+                                contents=user_prompt,
+                                config=config,
+                            ),
+                            timeout=self._settings.llm_timeout_seconds,
+                        )
+                        async for chunk in stream:
+                            text_delta = getattr(chunk, "text", None)
+                            if text_delta:
+                                emitted_any = True
+                                yield str(text_delta)
+                        return
+                    except (TimeoutError, genai_errors.APIError) as exc:
+                        if emitted_any:
+                            raise
+                        status_code = getattr(exc, "code", None)
+                        if (
+                            isinstance(exc, genai_errors.APIError)
+                            and status_code == 400
+                            and use_thinking
+                            and attempt_idx + 1 < len(thinking_attempts)
+                        ):
+                            logger.warning(
+                                "agent_gemini_stream_retry_without_thinking",
+                                model=model_name,
+                                status_code=status_code,
+                            )
+                            continue
+                        if self._is_retryable(exc) or (
+                            isinstance(exc, genai_errors.APIError) and status_code == 400
+                        ):
+                            last_exc = exc
+                            logger.warning(
+                                "agent_gemini_stream_retry",
+                                model=model_name,
+                                status_code=status_code,
+                                error_type=type(exc).__name__,
+                            )
+                            break
                         raise
-                    last_exc = exc
-                    logger.warning(
-                        "agent_gemini_stream_retry",
-                        model=model_name,
-                        status_code=getattr(exc, "code", None),
-                        error_type=type(exc).__name__,
-                    )
 
         if self._settings.openrouter_api_key:
             async for delta in self._openrouter_stream_text(

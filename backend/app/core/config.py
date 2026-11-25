@@ -96,14 +96,14 @@ class Settings(BaseSettings):
     # Guardrails, Timeouts & Rate Limits
     max_chat_input_chars: int = 2000
     langgraph_recursion_limit: int = 10
-    max_query_rewrites: int = 2
+    max_query_rewrites: int = 1
     llm_timeout_seconds: float = 30.0
     tool_timeout_seconds: float = 10.0
     rate_limit_chat: str = "15/minute"
     rate_limit_auth: str = "5/minute"
 
     # Local PDF Corpus
-    pdf_storage_dir: str = "doc/pdf-storege"
+    pdf_storage_dir: str = "doc/pdf-storage"
 
     @model_validator(mode="after")
     def _validate_production_secrets(self) -> "Settings":

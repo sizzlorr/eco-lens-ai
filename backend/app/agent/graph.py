@@ -70,6 +70,22 @@ def _emit(event_type: str, data: dict[str, Any]) -> None:
         return
 
 
+def _can_execute_another_rewrite(
+    rewrite_count: int,
+    max_rewrites: int,
+    recursion_limit: int,
+    *,
+    needs_external_tool: bool,
+    needs_chart: bool,
+) -> bool:
+    """Return True if another 3-node rewrite loop plus tail nodes fits under recursion_limit."""
+    if rewrite_count >= max_rewrites:
+        return False
+    steps_used = 3 * (rewrite_count + 1)
+    tail_steps = 2 + (1 if needs_external_tool else 0) + (1 if needs_chart else 0)
+    return (steps_used + 3 + tail_steps) < recursion_limit
+
+
 def build_agent_graph(
     deps: AgentDependencies,
     checkpointer: BaseCheckpointSaver[Any],
@@ -92,6 +108,12 @@ def build_agent_graph(
             f"{str(m.get('role', 'user')).upper()}: {str(m.get('content', ''))}"
             for m in recent_messages
         )
+        rewrite_guidance = ""
+        if rewrite_count > 0:
+            rewrite_guidance = (
+                "\nThis is a query-rewrite pass after low retrieval coverage. Broaden or refine "
+                "the search terms/filters using the prior refinement hint instead of repeating."
+            )
         system_prompt = (
             "You are an intent classifier and query rewriter for the Apple Product Environmental "
             "Reports (PER) Sustainability & LCA Copilot.\n"
@@ -108,10 +130,20 @@ def build_agent_graph(
             "storage capacity when storage-tier disambiguation is required\n"
             "- out_of_scope: unrelated to Apple sustainability, iPhone PERs, or grid carbon\n"
             "Rewrite follow-up queries into standalone search queries using canonical models."
+            f"{rewrite_guidance}"
         )
+        prior_rewrite_block = ""
+        if rewrite_count > 0:
+            prior_query = state.get("rewritten_query", "")
+            prior_filters = state.get("metadata_filters") or {}
+            prior_rewrite_block = (
+                f"Previous search query / grader refinement hint: {prior_query}\n"
+                f"Previous filters: {prior_filters}\n\n"
+            )
         prompt_body = (
             f"Running summary:\n{running_summary or '(none)'}\n\n"
             f"Recent messages:\n{history_lines or '(none)'}\n\n"
+            f"{prior_rewrite_block}"
             f"Current query (rewrite attempt {rewrite_count}):\n"
             f"{wrap_untrusted_content('user_query', user_input)}"
         )
@@ -211,13 +243,20 @@ def build_agent_graph(
         lca_rows = state.get("lca_rows") or []
         rewrite_count = int(state.get("rewrite_count", 0))
         max_rewrites = deps.settings.max_query_rewrites
+        can_rewrite = _can_execute_another_rewrite(
+            rewrite_count,
+            max_rewrites,
+            deps.settings.langgraph_recursion_limit,
+            needs_external_tool=bool(state.get("needs_external_tool")),
+            needs_chart=bool(state.get("needs_chart")),
+        )
 
         if not chunks and not lca_rows:
             if state.get("needs_external_tool"):
                 grade_value = "sufficient"
                 next_rewrites = rewrite_count
                 refined_query = state.get("rewritten_query", "")
-            elif rewrite_count < max_rewrites:
+            elif can_rewrite:
                 grade_value = "rewrite"
                 next_rewrites = rewrite_count + 1
                 refined_query = state.get("rewritten_query", "")
@@ -240,7 +279,10 @@ def build_agent_graph(
                 "Grade whether retrieved Apple PER chunks and structured LCA rows are relevant "
                 "and complete enough to answer the query. Choose 'rewrite' only if query terms "
                 "or model filters need refinement; choose 'clarify_storage' if a single-model "
-                "carbon footprint query omitted storage tier and multiple tiers exist."
+                "carbon footprint query omitted storage tier and multiple tiers exist. "
+                "Do not choose 'rewrite' if the requested model is not in the indexed corpus "
+                "or if retrieved results already represent the best available evidence—choose "
+                "'insufficient' or 'sufficient' instead."
             )
             user_prompt = (
                 f"Query: {state.get('rewritten_query', '')}\n"
@@ -254,7 +296,7 @@ def build_agent_graph(
                 max_output_tokens=1024,
             )
             grade_value = grade_res.grade
-            if grade_value == "rewrite" and rewrite_count >= max_rewrites:
+            if grade_value == "rewrite" and not can_rewrite:
                 grade_value = "sufficient" if (chunks or lca_rows) else "insufficient"
             next_rewrites = rewrite_count + 1 if grade_value == "rewrite" else rewrite_count
             refined_query = (
@@ -562,6 +604,8 @@ def build_agent_graph(
     def _route_after_grade(state: AgentState) -> str:
         if state.get("relevance_grade") == "rewrite":
             return "classify_intent"
+        if state.get("relevance_grade") == "clarify_storage":
+            return "generate_response"
         if state.get("needs_external_tool"):
             return "execute_tools"
         if state.get("needs_chart") and (state.get("lca_rows") or []):
@@ -569,7 +613,9 @@ def build_agent_graph(
         return "generate_response"
 
     def _route_after_tools(state: AgentState) -> str:
-        if state.get("needs_chart") and (state.get("lca_rows") or []):
+        steps_after_tools = 3 * (int(state.get("rewrite_count", 0)) + 1) + 1
+        can_build_chart = (steps_after_tools + 3) < deps.settings.langgraph_recursion_limit
+        if can_build_chart and state.get("needs_chart") and (state.get("lca_rows") or []):
             return "build_chart_spec"
         return "generate_response"
 

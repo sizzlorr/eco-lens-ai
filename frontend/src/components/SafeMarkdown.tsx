@@ -1,0 +1,125 @@
+import { Children, cloneElement, isValidElement, type ReactNode } from "react";
+import ReactMarkdown from "react-markdown";
+import remarkGfm from "remark-gfm";
+
+interface SafeMarkdownProps {
+  content: string;
+  onCitationClick?: (index: number) => void;
+}
+
+const CITATION_SPLIT_RE = /(\[\d+\])/g;
+const CITATION_NUM_RE = /^\[(\d+)\]$/;
+
+function renderTextWithCitations(
+  children: ReactNode,
+  onCitationClick?: (index: number) => void
+): ReactNode {
+  return Children.map(children, (child) => {
+    if (typeof child === "string") {
+      const parts = child.split(CITATION_SPLIT_RE);
+      if (parts.length === 1) {
+        return child;
+      }
+      return parts.map((part, idx) => {
+        const match = CITATION_NUM_RE.exec(part);
+        if (!match) {
+          return part;
+        }
+        const citationIndex = Number(match[1]);
+        return (
+          <button
+            key={`cit-${citationIndex}-${idx}`}
+            type="button"
+            className="citation-pill font-mono-tabular"
+            onClick={() => onCitationClick?.(citationIndex)}
+            aria-label={`View source citation ${citationIndex}`}
+          >
+            [{citationIndex}]
+          </button>
+        );
+      });
+    }
+
+    if (isValidElement<{ children?: ReactNode }>(child) && child.props.children !== undefined) {
+      return cloneElement(child, {
+        ...child.props,
+        children: renderTextWithCitations(child.props.children, onCitationClick),
+      });
+    }
+
+    return child;
+  });
+}
+
+export function SafeMarkdown({ content, onCitationClick }: SafeMarkdownProps) {
+  return (
+    <div className="prose-sm max-w-none leading-relaxed text-[var(--text-primary)]">
+      <ReactMarkdown
+        remarkPlugins={[remarkGfm]}
+        components={{
+          a: ({ href, children }) => {
+            if (typeof href === "string" && href.startsWith("https://")) {
+              return (
+                <a
+                  href={href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="font-medium text-[var(--accent-active)] underline decoration-[var(--accent-active)]/40 underline-offset-2 hover:decoration-[var(--accent-active)]"
+                >
+                  {children}
+                </a>
+              );
+            }
+            return <span className="text-[var(--text-secondary)]">{children}</span>;
+          },
+          p: ({ children }) => (
+            <p className="mb-2.5 last:mb-0">{renderTextWithCitations(children, onCitationClick)}</p>
+          ),
+          li: ({ children }) => (
+            <li className="mb-1">{renderTextWithCitations(children, onCitationClick)}</li>
+          ),
+          ul: ({ children }) => <ul className="mb-2.5 list-disc pl-5">{children}</ul>,
+          ol: ({ children }) => <ol className="mb-2.5 list-decimal pl-5">{children}</ol>,
+          blockquote: ({ children }) => (
+            <blockquote className="my-2 border-l-2 border-[var(--accent-eco)] pl-3 text-[var(--text-secondary)]">
+              {renderTextWithCitations(children, onCitationClick)}
+            </blockquote>
+          ),
+          table: ({ children }) => (
+            <div className="my-3 overflow-x-auto rounded-xl border border-slate-200/80 bg-white">
+              <table className="w-full border-collapse text-left text-xs">{children}</table>
+            </div>
+          ),
+          thead: ({ children }) => <thead className="bg-slate-50/90">{children}</thead>,
+          th: ({ children }) => (
+            <th className="border-b border-slate-200 px-3 py-2 font-semibold text-[var(--text-primary)]">
+              {renderTextWithCitations(children, onCitationClick)}
+            </th>
+          ),
+          td: ({ children }) => (
+            <td className="border-b border-slate-100 px-3 py-2 text-[var(--text-secondary)]">
+              {renderTextWithCitations(children, onCitationClick)}
+            </td>
+          ),
+          code: ({ children, className }) => {
+            const isBlock = Boolean(className);
+            if (isBlock) {
+              return (
+                <code className="font-mono-tabular block overflow-x-auto rounded-xl bg-slate-900/95 p-3 text-xs text-slate-100">
+                  {children}
+                </code>
+              );
+            }
+            return (
+              <code className="font-mono-tabular rounded-md bg-slate-100 px-1.5 py-0.5 text-xs text-slate-800">
+                {children}
+              </code>
+            );
+          },
+        }}
+      >
+        {content}
+      </ReactMarkdown>
+    </div>
+  );
+}
