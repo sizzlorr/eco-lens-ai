@@ -8,7 +8,9 @@ import { ChatPanel } from "./components/ChatPanel";
 import { LiveGraphCanvas } from "./components/LiveGraphCanvas";
 import {
   createInitialGraphSnapshot,
+  formatToolLabel,
   GRAPH_NODE_META,
+  resolveToolVisualNode,
   type GraphSnapshot,
   type LangGraphNodeId,
 } from "./components/graphTypes";
@@ -150,6 +152,7 @@ function Workspace() {
                   : prev.traversedEdges;
               return {
                 ...prev,
+                usedTools: nodeName === "execute_tools" ? true : prev.usedTools,
                 activeNodeId: nodeName,
                 activeEdge:
                   sourceNode && sourceNode !== nodeName
@@ -160,7 +163,7 @@ function Workspace() {
                   ...prev.nodes,
                   [nodeName]: {
                     ...prev.nodes[nodeName],
-                    status: nodeName === "execute_tools" ? "tool_calling" : "active",
+                    status: "active",
                   },
                 },
               };
@@ -168,25 +171,47 @@ function Workspace() {
             break;
           }
           case "state_diff": {
-            const nodeName = evt.data.node;
-            if (!isLangGraphNodeId(nodeName)) {
-              return;
-            }
+            const rawNode = evt.data.node;
             setGraphSnapshot((prev) => {
+              if (rawNode === "execute_tools") {
+                const diffPayload = prev.toolName
+                  ? { tool: prev.toolName, ...evt.data.diff }
+                  : evt.data.diff;
+                const nextNodes = {
+                  ...prev.nodes,
+                  execute_tools: {
+                    ...prev.nodes.execute_tools,
+                    stateDiff: diffPayload,
+                  },
+                };
+                if (prev.activeToolNodeId) {
+                  nextNodes[prev.activeToolNodeId] = {
+                    ...prev.nodes[prev.activeToolNodeId],
+                    stateDiff: diffPayload,
+                  };
+                }
+                return {
+                  ...prev,
+                  nodes: nextNodes,
+                };
+              }
+              if (!isLangGraphNodeId(rawNode)) {
+                return prev;
+              }
               const rewriteCount =
-                nodeName === "grade_relevance" && typeof evt.data.diff.rewrite_count === "number"
+                rawNode === "grade_relevance" && typeof evt.data.diff.rewrite_count === "number"
                   ? evt.data.diff.rewrite_count
                   : prev.rewriteCount;
               const isRewrite =
-                nodeName === "grade_relevance" && evt.data.diff.grade === "rewrite";
+                rawNode === "grade_relevance" && evt.data.diff.grade === "rewrite";
               return {
                 ...prev,
                 rewriteCount,
                 nodes: {
                   ...prev.nodes,
-                  [nodeName]: {
-                    ...prev.nodes[nodeName],
-                    status: isRewrite ? "rewriting" : prev.nodes[nodeName].status,
+                  [rawNode]: {
+                    ...prev.nodes[rawNode],
+                    status: isRewrite ? "rewriting" : prev.nodes[rawNode].status,
                     stateDiff: evt.data.diff,
                   },
                 },
@@ -195,44 +220,106 @@ function Workspace() {
             break;
           }
           case "node_completed": {
-            const nodeName = evt.data.node;
-            if (!isLangGraphNodeId(nodeName)) {
-              return;
-            }
-            setGraphSnapshot((prev) => ({
-              ...prev,
-              activeNodeId: prev.activeNodeId === nodeName ? null : prev.activeNodeId,
-              lastCompletedNodeId: nodeName,
-              activeEdge: prev.activeEdge?.target === nodeName ? null : prev.activeEdge,
-              nodes: {
-                ...prev.nodes,
-                [nodeName]: {
-                  ...prev.nodes[nodeName],
-                  status:
-                    prev.nodes[nodeName].status === "rewriting" ? "rewriting" : "completed",
-                  latencyMs: evt.data.latency_ms,
+            const rawNode = evt.data.node;
+            setGraphSnapshot((prev) => {
+              if (rawNode === "execute_tools") {
+                const toolChild = prev.activeToolNodeId;
+                const nextNodes = {
+                  ...prev.nodes,
+                  execute_tools: {
+                    ...prev.nodes.execute_tools,
+                    status: "completed" as const,
+                    latencyMs: evt.data.latency_ms,
+                  },
+                };
+                if (toolChild) {
+                  nextNodes[toolChild] = {
+                    ...prev.nodes[toolChild],
+                    status: "completed",
+                    latencyMs: evt.data.latency_ms,
+                  };
+                }
+                const matchesActiveNode =
+                  prev.activeNodeId === "execute_tools" ||
+                  (toolChild !== null && prev.activeNodeId === toolChild);
+                const matchesActiveEdge =
+                  prev.activeEdge?.target === "execute_tools" ||
+                  (toolChild !== null && prev.activeEdge?.target === toolChild);
+                return {
+                  ...prev,
+                  activeNodeId: matchesActiveNode ? null : prev.activeNodeId,
+                  lastCompletedNodeId: toolChild ?? "execute_tools",
+                  activeEdge: matchesActiveEdge ? null : prev.activeEdge,
+                  nodes: nextNodes,
+                };
+              }
+              if (!isLangGraphNodeId(rawNode)) {
+                return prev;
+              }
+              return {
+                ...prev,
+                activeNodeId: prev.activeNodeId === rawNode ? null : prev.activeNodeId,
+                lastCompletedNodeId: rawNode,
+                activeEdge: prev.activeEdge?.target === rawNode ? null : prev.activeEdge,
+                nodes: {
+                  ...prev.nodes,
+                  [rawNode]: {
+                    ...prev.nodes[rawNode],
+                    status:
+                      prev.nodes[rawNode].status === "rewriting" ? "rewriting" : "completed",
+                    latencyMs: evt.data.latency_ms,
+                  },
                 },
-              },
-            }));
+              };
+            });
             break;
           }
           case "tool_called": {
-            setGraphSnapshot((prev) => ({
-              ...prev,
-              usedTools: true,
-              toolName: evt.data.tool,
-              nodes: {
+            const visualNode = resolveToolVisualNode(evt.data.tool);
+            setGraphSnapshot((prev) => {
+              const parentEdgeKey = "grade_relevance->execute_tools";
+              const edgeKey = `execute_tools->${visualNode}`;
+              const nextTraversed = [...prev.traversedEdges];
+              if (!nextTraversed.includes(parentEdgeKey)) {
+                nextTraversed.push(parentEdgeKey);
+              }
+              if (!nextTraversed.includes(edgeKey)) {
+                nextTraversed.push(edgeKey);
+              }
+              const nextNodes = {
                 ...prev.nodes,
                 execute_tools: {
                   ...prev.nodes.execute_tools,
-                  status: "tool_calling",
-                  toolSummary: `Running ${evt.data.tool}...`,
+                  status: "tool_calling" as const,
+                  toolSummary: formatToolLabel(evt.data.tool),
                 },
-              },
-            }));
+                [visualNode]: {
+                  ...prev.nodes[visualNode],
+                  status: "tool_calling" as const,
+                  toolSummary: `Running ${formatToolLabel(evt.data.tool)}...`,
+                },
+              };
+              if (prev.activeToolNodeId && prev.activeToolNodeId !== visualNode) {
+                nextNodes[prev.activeToolNodeId] = {
+                  ...prev.nodes[prev.activeToolNodeId],
+                  status: "completed",
+                };
+              }
+              return {
+                ...prev,
+                usedTools: true,
+                toolName: evt.data.tool,
+                activeNodeId: visualNode,
+                activeToolNodeId: visualNode,
+                activeEdge: { source: "execute_tools", target: visualNode },
+                traversedEdges: nextTraversed,
+                nodes: nextNodes,
+              };
+            });
             break;
           }
           case "tool_result": {
+            const visualNode = resolveToolVisualNode(evt.data.tool);
             setGraphSnapshot((prev) => ({
               ...prev,
               toolName: evt.data.tool,
@@ -241,6 +328,10 @@ function Workspace() {
                 ...prev.nodes,
                 execute_tools: {
                   ...prev.nodes.execute_tools,
+                  toolSummary: `${formatToolLabel(evt.data.tool)} (${evt.data.status})`,
+                },
+                [visualNode]: {
+                  ...prev.nodes[visualNode],
                   toolSummary: evt.data.summary,
                 },
               },
@@ -277,14 +368,22 @@ function Workspace() {
               if (!failedNode) {
                 return { ...prev, activeEdge: null };
               }
+              const nextNodes = {
+                ...prev.nodes,
+                [failedNode]: { ...prev.nodes[failedNode], status: "error" as const },
+              };
+              if (
+                (failedNode === "mcp_fetch" || failedNode === "ecology_apis") &&
+                (prev.nodes.execute_tools.status === "active" ||
+                  prev.nodes.execute_tools.status === "tool_calling")
+              ) {
+                nextNodes.execute_tools = { ...prev.nodes.execute_tools, status: "error" };
+              }
               return {
                 ...prev,
                 activeNodeId: null,
                 activeEdge: null,
-                nodes: {
-                  ...prev.nodes,
-                  [failedNode]: { ...prev.nodes[failedNode], status: "error" },
-                },
+                nodes: nextNodes,
               };
             });
             break;

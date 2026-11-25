@@ -113,7 +113,12 @@ class _FakeRetriever:
         *,
         chunks: list[RetrievedChunk] | None = None,
         lca_rows: list[dict[str, Any]] | None = None,
+        canonical_models: list[str] | None = None,
     ) -> None:
+        self._canonical_models = (
+            ["iPhone 16", "iPhone 17"] if canonical_models is None else canonical_models
+        )
+        self.last_lca_filters: LcaFilterParams | None = None
         self._chunks = (
             [
                 RetrievedChunk(
@@ -149,7 +154,7 @@ class _FakeRetriever:
 
     async def fetch_canonical_models(self, session: Any) -> list[str]:
         del session
-        return ["iPhone 16", "iPhone 17"]
+        return list(self._canonical_models)
 
     async def hybrid_search(
         self,
@@ -166,7 +171,8 @@ class _FakeRetriever:
     async def query_lca_metrics(
         self, session: Any, filters: LcaFilterParams
     ) -> list[dict[str, Any]]:
-        del session, filters
+        del session
+        self.last_lca_filters = filters
         return list(self._lca_rows)
 
 
@@ -741,3 +747,203 @@ async def test_mixed_indexed_and_unindexed_iphone_models_answers_for_indexed() -
         assert "iPhone 12" in llm.last_stream_user_prompt
         assert "not present in the indexed PER knowledge base" in llm.last_stream_user_prompt
         assert any(t == "chart_spec" for t, _ in events)
+
+
+async def test_grade_relevance_degrades_gracefully_on_llm_error_when_context_exists() -> None:
+    class _FailingGraderLLM(_FakeLLM):
+        async def generate_structured(
+            self,
+            *,
+            system_prompt: str,
+            user_prompt: str,
+            response_model: type[Any],
+            max_output_tokens: int = 1024,
+            prefer_fast: bool = False,
+        ) -> Any:
+            if response_model.__name__ == "RelevanceGrade":
+                raise ValueError("OpenRouter returned empty structured content")
+            return await super().generate_structured(
+                system_prompt=system_prompt,
+                user_prompt=user_prompt,
+                response_model=response_model,
+                max_output_tokens=max_output_tokens,
+                prefer_fast=prefer_fast,
+            )
+
+    saver = MemorySaver()
+    llm = _FailingGraderLLM(
+        intent_seq=[
+            IntentClassification(
+                intent="hybrid",
+                rewritten_query="iPhone 17 256GB vs France grid",
+                filters=MetadataFilters(model_names=["iPhone 17"], metric_focus="total_co2e"),
+                needs_chart=True,
+                needs_external_tool=True,
+                external_tool_hint="eu_grid_renewables",
+                country_code="fr",
+            )
+        ],
+        tokens=["iPhone 17 emits 54 kg CO2e [1]."],
+    )
+    runtime = ChatRuntime(
+        llm=llm,
+        retriever=_FakeRetriever(),
+        tool_runner=_FakeToolRunner(),
+        checkpointer=saver,
+    )
+    client, _db, token_a, _tb, _ua, _ub = _setup_chat_app(runtime)
+
+    async with client:
+        resp = await client.post(
+            "/api/v1/chat/stream",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={"message": "Compare iPhone 17 with France grid"},
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert events[-1][0] == "done"
+        assert not any(t == "error" for t, _ in events)
+        assert any(t == "chart_spec" for t, _ in events)
+        assert any(t == "tool_result" for t, _ in events)
+
+
+async def test_country_energy_comparison_routes_to_eu_grid_tool_and_chart_with_mixed_storage() -> (
+    None
+):
+    saver = MemorySaver()
+    llm = _FakeLLM(
+        intent_seq=[
+            IntentClassification(
+                intent="cross_model_chart",
+                rewritten_query="compare iPhone 17 512GB vs iPhone Duo 256GB energy France",
+                filters=MetadataFilters(
+                    model_names=["iPhone 17", "iPhone Duo"],
+                    storage_gb=512,
+                    metric_focus="total_co2e",
+                ),
+                needs_chart=True,
+                needs_external_tool=False,
+            )
+        ],
+        tokens=["iPhone 17 (512GB) emits 61 kg CO2e vs iPhone Duo (256GB) 93 kg CO2e [1]."],
+    )
+    retriever = _FakeRetriever(
+        canonical_models=["iPhone 17", "iPhone Duo"],
+        lca_rows=[
+            {
+                "model_name": "iPhone 17",
+                "release_year": 2025,
+                "storage_gb": 512,
+                "total_co2e_kg": 61.0,
+            },
+            {
+                "model_name": "iPhone Duo",
+                "release_year": 2025,
+                "storage_gb": 256,
+                "total_co2e_kg": 93.0,
+            },
+        ],
+    )
+    runtime = ChatRuntime(
+        llm=llm,
+        retriever=retriever,
+        tool_runner=_FakeToolRunner(),
+        checkpointer=saver,
+    )
+    client, _db, token_a, _tb, _ua, _ub = _setup_chat_app(runtime)
+
+    async with client:
+        resp = await client.post(
+            "/api/v1/chat/stream",
+            headers={"Authorization": f"Bearer {token_a}"},
+            json={
+                "message": (
+                    "how many energy in France iphome 17 512 gb save "
+                    "in compare with iphone duo 256gb?"
+                )
+            },
+        )
+        assert resp.status_code == 200
+        events = _parse_sse(resp.text)
+        assert events[-1][0] == "done"
+        assert not any(t == "error" for t, _ in events)
+        assert retriever.last_lca_filters is not None
+        assert retriever.last_lca_filters.storage_gb is None
+
+        tool_results = [d for t, d in events if t == "tool_result"]
+        assert len(tool_results) == 1
+        assert "FR 61.2% renewables" in tool_results[0]["summary"]
+        assert any(t == "chart_spec" for t, _ in events)
+
+
+async def test_storage_clarification_preserves_country_for_followup_turn() -> None:
+    saver = MemorySaver()
+    llm = _FakeLLM(
+        intent_seq=[
+            IntentClassification(
+                intent="clarify_storage",
+                rewritten_query="iPhone 17 carbon footprint in Belgium",
+                filters=MetadataFilters(model_names=["iPhone 17"], metric_focus="total_co2e"),
+                clarification_reason="iPhone 17 has multiple storage tiers.",
+            ),
+            IntentClassification(
+                intent="single_model_rag",
+                rewritten_query="iPhone 17 256GB carbon footprint",
+                filters=MetadataFilters(
+                    model_names=["iPhone 17"], storage_gb=256, metric_focus="total_co2e"
+                ),
+                needs_external_tool=False,
+            ),
+        ],
+        tokens=["iPhone 17 (256GB) emits 55 kg CO2e [1], and Belgium grid renewables are 61.2%."],
+    )
+    retriever = _FakeRetriever(
+        canonical_models=["iPhone 17"],
+        lca_rows=[
+            {
+                "model_name": "iPhone 17",
+                "release_year": 2025,
+                "storage_gb": 256,
+                "total_co2e_kg": 55.0,
+            }
+        ],
+    )
+    runtime = ChatRuntime(
+        llm=llm,
+        retriever=retriever,
+        tool_runner=_FakeToolRunner(),
+        checkpointer=saver,
+    )
+    client, _db, token_a, _tb, _ua, _ub = _setup_chat_app(runtime)
+    headers = {"Authorization": f"Bearer {token_a}"}
+
+    async with client:
+        resp1 = await client.post(
+            "/api/v1/chat/stream",
+            headers=headers,
+            json={"message": "what footprint of iphone 17 in belgium?"},
+        )
+        assert resp1.status_code == 200
+        events1 = _parse_sse(resp1.text)
+        assert events1[-1][0] == "done"
+        thread_id = next(d["thread_id"] for t, d in events1 if t == "done")
+
+        session1 = await client.get("/api/v1/chat/session", headers=headers)
+        assert session1.json()["active_entities"]["pending_country_code"] == "be"
+
+        resp2 = await client.post(
+            "/api/v1/chat/stream",
+            headers=headers,
+            json={"message": "256", "thread_id": thread_id},
+        )
+        assert resp2.status_code == 200
+        events2 = _parse_sse(resp2.text)
+        assert events2[-1][0] == "done"
+        tool_results = [d for t, d in events2 if t == "tool_result"]
+        assert len(tool_results) == 1
+        assert "BE 61.2% renewables" in tool_results[0]["summary"]
+        assert "61.2% renewables" in llm.last_stream_user_prompt
+        assert "belgium" in llm.last_stream_user_prompt.lower()
+
+        session2 = await client.get("/api/v1/chat/session", headers=headers)
+        assert "pending_country_code" not in session2.json()["active_entities"]

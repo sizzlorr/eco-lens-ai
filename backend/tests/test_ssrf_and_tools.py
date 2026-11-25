@@ -120,7 +120,9 @@ async def test_policy_gated_tool_runner_parses_open_ecology_apis(
 
     grid = await runner.fetch_eu_grid_renewables(country_code="fr")
     assert grid.status == "ok"
-    assert "FR" in grid.summary and "62.5%" in grid.summary
+    assert "France" in grid.summary and "FR" in grid.summary and "62.5%" in grid.summary
+    assert "optimal clean-energy charging window" in grid.summary
+    assert "grid_signal=" not in grid.summary and "renewable_share=" not in grid.summary
     assert grid.content.startswith("<untrusted_tool_output")
 
     aq = await runner.fetch_open_meteo_air_quality()

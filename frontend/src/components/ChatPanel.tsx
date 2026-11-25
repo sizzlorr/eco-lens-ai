@@ -95,9 +95,9 @@ export function ChatPanel({
       <button
         type="button"
         onClick={onToggleCollapse}
-        className="glass-pill fixed left-4 top-20 z-10 flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-white"
+        className="glass-pill fixed right-4 top-20 z-10 flex items-center gap-2 px-3.5 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-white"
       >
-        <ChevronRight className="h-4 w-4 text-[var(--accent-eco)]" strokeWidth={1.8} />
+        <ChevronLeft className="h-4 w-4 text-[var(--accent-eco)]" strokeWidth={1.8} />
         Open Chat
       </button>
     );
@@ -105,7 +105,7 @@ export function ChatPanel({
 
   return (
     <section
-      className="glass-chrome fixed bottom-4 left-4 top-18 z-10 flex w-[calc(100vw-2rem)] flex-col p-4 lg:w-[46%] lg:max-w-[660px]"
+      className="glass-chrome fixed bottom-4 right-4 top-18 z-10 flex w-[calc(100vw-2rem)] flex-col p-4 lg:w-[46%] lg:max-w-[660px]"
       aria-label="Sustainability Copilot Chat"
     >
       <div className="mb-3 flex items-center justify-between border-b border-slate-200/70 pb-2.5">
@@ -121,8 +121,8 @@ export function ChatPanel({
           className="glass-pill hidden items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] lg:flex"
           title="Collapse chat to view full-screen graph"
         >
-          <ChevronLeft className="h-3.5 w-3.5" strokeWidth={1.6} />
           Focus Graph
+          <ChevronRight className="h-3.5 w-3.5" strokeWidth={1.6} />
         </button>
       </div>
 

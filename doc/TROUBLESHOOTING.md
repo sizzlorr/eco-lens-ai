@@ -129,3 +129,38 @@ Tracks notable runtime, build, and integration errors encountered during develop
   - Updated `PolicyGatedToolRunner._fetch_via_mcp` to pass `{"url": url, "max_length": 150_000, "raw": True}` (avoiding `node ExtractArticle.js` inside `python:3.12-slim` containers), unwrap LangChain text blocks cleanly, raise on `mcp-server-fetch` error strings so `safe_https_get` fallback triggers, canonicalize `apple.com/environment` → `https://www.apple.com/environment/`, and extract readable body text via stdlib `HTMLParser` (`extract_readable_text_from_html`) before capping to `5500` chars.
   - Updated `generate_response` and `classify_intent` system prompts in `backend/app/agent/graph.py` to ground answers in `External live tool context` (`<untrusted_tool_output>`) as factual reference data.
   - Added regression tests in `backend/tests/test_ssrf_and_tools.py`.
+
+---
+
+## 10. `AttributeError: 'NoneType' object has no attribute 'strip'` in OpenRouter structured fallback
+
+- **Date / Component:** 2026-11-25 — `backend/app/agent/llm.py`, `backend/app/ingestion/extractor.py`, `backend/app/agent/graph.py`
+- **Problem:** During `grade_relevance`, OpenRouter structured fallback raised `AttributeError: 'NoneType' object has no attribute 'strip'` inside `extract_json_payload(raw_content)` when all Gemini models were on cooldown.
+- **Root Cause:** OpenRouter (`google/gemini-2.5-flash` with `response_format={"type": "json_object"}` and `max_tokens=1024`) can return `choices[0].message.content = None` when reasoning tokens or upstream truncation consume the budget, and `extract_json_payload` assumed `raw_text` was always a non-null `str`.
+- **Fix & Prevention:**
+  - Updated `extract_json_payload` to accept `str | None` and added `extract_openrouter_message_text` (supporting `str`, list-of-blocks `content`, and `reasoning` JSON fallback) used by both `_openrouter_structured` (`llm.py`) and `_extract_with_openrouter` (`extractor.py`).
+  - Updated `_openrouter_structured` to raise `max_tokens` (`>= 2048`) and retry once without `response_format` (`>= 3072` tokens) if `content` is empty or fails validation.
+  - Added a defensive fallback in `grade_relevance` (`graph.py`) to degrade to `"sufficient"` when retrieved chunks or LCA rows are already present and the grader LLM call fails.
+
+---
+
+## 11. React Flow `Backspace` deletes inspected nodes (`deleteKeyCode="Backspace"`)
+
+- **Date / Component:** 2026-11-25 — `frontend/src/components/LiveGraphCanvas.tsx`
+- **Problem:** After clicking LangGraph nodes to inspect their `state_diff` and pressing `Backspace` (or using a modifier key while editing), all but the unclicked nodes vanished from the React Flow canvas (`only 2 nodes left on UI`).
+- **Root Cause:** `@xyflow/react` defaults to `elementsSelectable={true}` and `deleteKeyCode="Backspace"`. Clicking a node selected it in React Flow's store, and pressing `Backspace` triggered `useGlobalKeyHandler` → `deleteElements(...)`, removing the selected nodes from the canvas.
+- **Fix & Prevention:**
+  - Disabled React Flow selection/deletion/dragging (`deleteKeyCode={null}`, `selectionKeyCode={null}`, `multiSelectionKeyCode={null}`, `nodesDraggable={false}`, `nodesConnectable={false}`, `elementsSelectable={false}`, plus `selectable: false, deletable: false` per node and `deletable: false` per edge) while keeping `onNodeClick` active for the Node Inspector.
+  - Replaced `<Controls onFitView>` with a custom `<ControlButton>` calling our inset-aware `handleFitView` so React Flow's default `fitView` no longer races with chat-panel inset framing.
+  - Added a Vitest regression test in `frontend/src/tests/context_and_graph.test.tsx`.
+
+---
+
+## 12. React Flow v12 nodes blink and disappear during live SSE updates (`adoptUserNodes` wipes `measured` and `handleBounds`)
+
+- **Date / Component:** 2026-11-25 — `frontend/src/components/LiveGraphCanvas.tsx`
+- **Problem:** During live SSE execution (e.g., MCP fetch queries), the React Flow graph blinked on every event and non-resized/earlier nodes (`Classify Intent`, `Ecology APIs`, `Build Chart Spec`) and their edges vanished from the canvas.
+- **Root Cause:** Passing a freshly reconstructed `useMemo` `nodes` array without `onNodesChange` caused `@xyflow/system`'s `adoptUserNodes` to reset `internalNode.measured` (`width`/`height: undefined`) and `internals.handleBounds` (`parseHandles` returns `undefined` when `!userNode.measured`) on every snapshot update. That set `visibility: hidden` on all nodes until `ResizeObserver` re-fired; nodes whose height did not change on the final update stayed permanently hidden with missing edges.
+- **Fix & Prevention:**
+  - Switched `LiveGraphCanvas` to `useNodesState` + filtered `onNodesChange` (applying `"dimensions"` updates to `node.measured` while filtering out `"remove"` and `"select"`), added `initialWidth` / `initialHeight` (`GRAPH_NODE_WIDTH` / `GRAPH_NODE_HEIGHT`), and preserved object identity for untouched nodes and `...node` (including `measured`) for updated nodes in `setNodes`.
+  - Added a multi-step `rerender` visibility regression test in `frontend/src/tests/context_and_graph.test.tsx` asserting every `rf__node-*` wrapper stays `visibility: visible`.

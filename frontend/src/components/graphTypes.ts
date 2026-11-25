@@ -3,9 +3,32 @@ export type LangGraphNodeId =
   | "retrieve_context"
   | "grade_relevance"
   | "execute_tools"
+  | "mcp_fetch"
+  | "ecology_apis"
   | "build_chart_spec"
   | "generate_response"
   | "validate_and_finalize";
+
+export type ToolVisualNodeId = "mcp_fetch" | "ecology_apis";
+
+export function resolveToolVisualNode(toolName: string): ToolVisualNodeId {
+  return toolName === "mcp_fetch_apple_environment" ? "mcp_fetch" : "ecology_apis";
+}
+
+export function formatToolLabel(toolName: string): string {
+  switch (toolName) {
+    case "mcp_fetch_apple_environment":
+      return "MCP: apple.com/environment";
+    case "eu_grid_renewables":
+      return "API: EU Grid Renewables";
+    case "open_meteo_air_quality":
+      return "API: Open-Meteo Air Quality";
+    case "open_meteo_solar":
+      return "API: Open-Meteo Solar";
+    default:
+      return toolName;
+  }
+}
 
 export type GraphNodeStatus =
   | "idle"
@@ -25,6 +48,7 @@ export interface NodeRuntimeState {
 export interface GraphSnapshot {
   nodes: Record<LangGraphNodeId, NodeRuntimeState>;
   activeNodeId: LangGraphNodeId | null;
+  activeToolNodeId: ToolVisualNodeId | null;
   lastCompletedNodeId: LangGraphNodeId | null;
   activeEdge: { source: LangGraphNodeId; target: LangGraphNodeId } | null;
   traversedEdges: string[];
@@ -46,11 +70,14 @@ export function createInitialGraphSnapshot(): GraphSnapshot {
       retrieve_context: { status: "idle" },
       grade_relevance: { status: "idle" },
       execute_tools: { status: "idle" },
+      mcp_fetch: { status: "idle" },
+      ecology_apis: { status: "idle" },
       build_chart_spec: { status: "idle" },
       generate_response: { status: "idle" },
       validate_and_finalize: { status: "idle" },
     },
     activeNodeId: null,
+    activeToolNodeId: null,
     lastCompletedNodeId: null,
     activeEdge: null,
     traversedEdges: [],
@@ -67,51 +94,63 @@ export interface NodeMeta {
   y: number;
 }
 
-export const GRAPH_NODE_WIDTH = 256;
+export const GRAPH_NODE_WIDTH = 232;
 export const GRAPH_NODE_HEIGHT = 88;
 
 export const GRAPH_NODE_META: Record<LangGraphNodeId, NodeMeta> = {
   classify_intent: {
     title: "Classify Intent",
     subtitle: "Query rewrite & filters",
-    x: 180,
+    x: 240,
     y: 20,
   },
   retrieve_context: {
     title: "Retrieve Context",
     subtitle: "Hybrid RRF + LCA SQL",
-    x: 180,
-    y: 160,
+    x: 240,
+    y: 150,
   },
   grade_relevance: {
     title: "Grade Relevance",
     subtitle: "Coverage & rewrite loop",
-    x: 180,
-    y: 300,
+    x: 240,
+    y: 280,
   },
   execute_tools: {
-    title: "Execute Tools",
-    subtitle: "SSRF-gated MCP / APIs",
-    x: -20,
-    y: 445,
+    title: "Tools",
+    subtitle: "SSRF policy gate & router",
+    x: -48,
+    y: 420,
+  },
+  mcp_fetch: {
+    title: "MCP Fetch",
+    subtitle: "mcp-server-fetch · apple.com",
+    x: -180,
+    y: 565,
+  },
+  ecology_apis: {
+    title: "Ecology APIs",
+    subtitle: "EU Grid · Air Quality · Solar",
+    x: 84,
+    y: 565,
   },
   build_chart_spec: {
     title: "Build Chart Spec",
     subtitle: "Validated Recharts JSON",
-    x: 380,
-    y: 445,
+    x: 396,
+    y: 565,
   },
   generate_response: {
     title: "Generate Response",
     subtitle: "Grounded token stream",
-    x: 180,
-    y: 590,
+    x: 240,
+    y: 710,
   },
   validate_and_finalize: {
     title: "Validate & Finalize",
     subtitle: "Citations & context budget",
-    x: 180,
-    y: 730,
+    x: 240,
+    y: 840,
   },
 };
 
@@ -131,9 +170,9 @@ export function computeFullGraphViewport(
 
   const topInset = 76;
   const bottomInset = 24;
-  const leftInset =
+  const leftInset = 24;
+  const rightInset =
     !chatCollapsed && containerWidth >= 1024 ? Math.min(containerWidth * 0.46, 660) + 32 : 24;
-  const rightInset = 24;
 
   const availW = Math.max(240, containerWidth - leftInset - rightInset);
   const availH = Math.max(240, containerHeight - topInset - bottomInset);

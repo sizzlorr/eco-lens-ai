@@ -12,7 +12,11 @@ from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types as genai_types
 
-from app.agent.llm import extract_json_payload, supports_thinking_budget_zero
+from app.agent.llm import (
+    extract_json_payload,
+    extract_openrouter_message_text,
+    supports_thinking_budget_zero,
+)
 from app.core.config import Settings
 from app.core.logging import get_logger
 from app.ingestion.schemas import (
@@ -206,7 +210,7 @@ class GeminiNativePdfExtractor:
             resp.raise_for_status()
             data = resp.json()
 
-        content = data["choices"][0]["message"]["content"]
+        content = extract_openrouter_message_text(data)
         return ExtractedPerDocument.model_validate_json(extract_json_payload(content))
 
 

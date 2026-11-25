@@ -31,8 +31,10 @@ def clear_gemini_cooldowns() -> None:
     _GEMINI_MODEL_COOLDOWNS.clear()
 
 
-def extract_json_payload(raw_text: str) -> str:
+def extract_json_payload(raw_text: str | None) -> str:
     """Strip Markdown code fences or surrounding prose from structured JSON output."""
+    if not raw_text:
+        return ""
     stripped = raw_text.strip()
     fence_match = _FENCED_JSON_RE.search(stripped)
     if fence_match:
@@ -42,6 +44,35 @@ def extract_json_payload(raw_text: str) -> str:
     if first_brace != -1 and last_brace > first_brace:
         return stripped[first_brace : last_brace + 1]
     return stripped
+
+
+def extract_openrouter_message_text(data: dict[str, Any]) -> str:
+    """Safely extract message text from an OpenRouter chat-completions JSON response."""
+    choices = data.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return ""
+    message = choices[0].get("message") or {}
+    if not isinstance(message, dict):
+        return ""
+
+    content = message.get("content")
+    if isinstance(content, str) and content.strip():
+        return content
+    if isinstance(content, list):
+        parts = [
+            str(item.get("text"))
+            for item in content
+            if isinstance(item, dict) and item.get("text") is not None
+        ]
+        joined = "\n".join(parts).strip()
+        if joined:
+            return joined
+
+    for reasoning_key in ("reasoning", "reasoning_content"):
+        reasoning = message.get(reasoning_key)
+        if isinstance(reasoning, str) and "{" in reasoning and "}" in reasoning:
+            return reasoning
+    return ""
 
 
 def supports_thinking_budget_zero(model_name: str) -> bool:
@@ -275,35 +306,66 @@ class CloudAgentLLMClient:
         max_output_tokens: int,
     ) -> T:
         schema_json = json.dumps(response_model.model_json_schema())
-        payload = {
-            "model": self._settings.openrouter_model,
-            "temperature": 0.0,
-            "max_tokens": max_output_tokens,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {
-                    "role": "system",
-                    "content": (
-                        f"{system_prompt}\n\nReturn strict JSON matching schema:\n{schema_json}"
-                    ),
-                },
-                {"role": "user", "content": user_prompt},
-            ],
-        }
         headers = {
             "Authorization": f"Bearer {self._settings.openrouter_api_key}",
             "Content-Type": "application/json",
         }
+        attempts: list[tuple[bool, int]] = [
+            (True, max(max_output_tokens, 2048)),
+            (False, max(max_output_tokens * 2, 3072)),
+        ]
+        last_exc: Exception | None = None
+
         async with httpx.AsyncClient(timeout=self._settings.llm_timeout_seconds) as client:
-            resp = await client.post(
-                f"{self._settings.openrouter_base_url.rstrip('/')}/chat/completions",
-                headers=headers,
-                json=payload,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-        raw_content = data["choices"][0]["message"]["content"]
-        return response_model.model_validate_json(extract_json_payload(raw_content))
+            for use_json_format, token_cap in attempts:
+                payload: dict[str, Any] = {
+                    "model": self._settings.openrouter_model,
+                    "temperature": 0.0,
+                    "max_tokens": token_cap,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": (
+                                f"{system_prompt}\n\nReturn strict JSON matching schema:\n"
+                                f"{schema_json}"
+                            ),
+                        },
+                        {"role": "user", "content": user_prompt},
+                    ],
+                }
+                if use_json_format:
+                    payload["response_format"] = {"type": "json_object"}
+
+                resp = await client.post(
+                    f"{self._settings.openrouter_base_url.rstrip('/')}/chat/completions",
+                    headers=headers,
+                    json=payload,
+                )
+                resp.raise_for_status()
+                data = resp.json()
+                raw_content = extract_openrouter_message_text(data)
+                json_text = extract_json_payload(raw_content)
+                if not json_text:
+                    last_exc = ValueError("OpenRouter returned empty structured content")
+                    logger.warning(
+                        "agent_openrouter_structured_empty_content",
+                        use_json_format=use_json_format,
+                        token_cap=token_cap,
+                    )
+                    continue
+                try:
+                    return response_model.model_validate_json(json_text)
+                except Exception as exc:
+                    last_exc = exc
+                    logger.warning(
+                        "agent_openrouter_structured_validation_retry",
+                        use_json_format=use_json_format,
+                        error_type=type(exc).__name__,
+                    )
+
+        if last_exc is not None:
+            raise last_exc
+        raise ValueError("OpenRouter structured generation failed without response")
 
     async def stream_text(
         self,

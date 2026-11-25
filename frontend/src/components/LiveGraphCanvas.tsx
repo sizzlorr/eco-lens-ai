@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   Background,
   BaseEdge,
+  ControlButton,
   Controls,
   EdgeLabelRenderer,
   Handle,
@@ -9,20 +10,24 @@ import {
   Position,
   ReactFlow,
   ReactFlowProvider,
+  useNodesState,
   useReactFlow,
   type Edge,
   type EdgeProps,
   type Node,
   type NodeProps,
+  type OnNodesChange,
 } from "@xyflow/react";
 import {
   AlertTriangle,
   BarChart3,
   CheckCircle2,
+  CloudSun,
   Compass,
   Database,
   FileCheck2,
   GitBranch,
+  Globe,
   Loader2,
   Sparkles,
   Wrench,
@@ -30,7 +35,9 @@ import {
 import {
   computeFullGraphViewport,
   formatNodeLatency,
+  GRAPH_NODE_HEIGHT,
   GRAPH_NODE_META,
+  GRAPH_NODE_WIDTH,
   type GraphNodeStatus,
   type GraphSnapshot,
   type LangGraphNodeId,
@@ -58,6 +65,10 @@ function renderNodeIcon(nodeId: LangGraphNodeId) {
       return <Compass className="h-4 w-4" strokeWidth={1.6} />;
     case "execute_tools":
       return <Wrench className="h-4 w-4" strokeWidth={1.6} />;
+    case "mcp_fetch":
+      return <Globe className="h-4 w-4" strokeWidth={1.6} />;
+    case "ecology_apis":
+      return <CloudSun className="h-4 w-4" strokeWidth={1.6} />;
     case "build_chart_spec":
       return <BarChart3 className="h-4 w-4" strokeWidth={1.6} />;
     case "generate_response":
@@ -95,7 +106,7 @@ function GlassGraphNode({ data }: NodeProps<GlassFlowNode>) {
 
   return (
     <div
-      className={`glass-node w-[256px] px-3.5 py-2.5 ${borderClass} ${
+      className={`glass-node w-[232px] px-3.5 py-2.5 ${borderClass} ${
         data.isSelected ? "ring-2 ring-slate-400/50" : ""
       }`}
       data-testid={`graph-node-${data.nodeId}`}
@@ -186,7 +197,7 @@ function GlassGraphNode({ data }: NodeProps<GlassFlowNode>) {
           className="!h-2 !w-2 !border-0 !bg-amber-500/70"
         />
       )}
-      {data.nodeId === "execute_tools" && (
+      {(data.nodeId === "ecology_apis" || data.nodeId === "mcp_fetch") && (
         <Handle
           id="to-chart"
           type="source"
@@ -242,6 +253,35 @@ function RewriteLoopEdge({
 const NODE_TYPES = { glassNode: GlassGraphNode };
 const EDGE_TYPES = { rewriteLoop: RewriteLoopEdge };
 
+function buildInitialFlowNodes(
+  snapshot: GraphSnapshot,
+  inspectedNodeId: LangGraphNodeId
+): GlassFlowNode[] {
+  return (Object.keys(GRAPH_NODE_META) as LangGraphNodeId[]).map((nodeId) => {
+    const meta = GRAPH_NODE_META[nodeId];
+    const runtime = snapshot.nodes[nodeId];
+    return {
+      id: nodeId,
+      type: "glassNode",
+      position: { x: meta.x, y: meta.y },
+      initialWidth: GRAPH_NODE_WIDTH,
+      initialHeight: GRAPH_NODE_HEIGHT,
+      draggable: false,
+      selectable: false,
+      deletable: false,
+      data: {
+        nodeId,
+        title: meta.title,
+        subtitle: meta.subtitle,
+        status: runtime.status,
+        latencyMs: runtime.latencyMs,
+        toolSummary: runtime.toolSummary,
+        isSelected: inspectedNodeId === nodeId,
+      },
+    };
+  });
+}
+
 interface LiveGraphCanvasProps {
   snapshot: GraphSnapshot;
   chatCollapsed: boolean;
@@ -261,28 +301,52 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
     typeof window.matchMedia === "function" &&
     window.matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const nodes: GlassFlowNode[] = useMemo(() => {
-    return (Object.keys(GRAPH_NODE_META) as LangGraphNodeId[]).map((nodeId) => {
-      const meta = GRAPH_NODE_META[nodeId];
-      const runtime = snapshot.nodes[nodeId];
-      return {
-        id: nodeId,
-        type: "glassNode",
-        position: { x: meta.x, y: meta.y },
-        draggable: false,
-        selectable: true,
-        data: {
-          nodeId,
-          title: meta.title,
-          subtitle: meta.subtitle,
-          status: runtime.status,
-          latencyMs: runtime.latencyMs,
-          toolSummary: runtime.toolSummary,
-          isSelected: inspectedNodeId === nodeId,
-        },
-      };
+  const [nodes, setNodes, rawOnNodesChange] = useNodesState<GlassFlowNode>(
+    buildInitialFlowNodes(snapshot, inspectedNodeId)
+  );
+
+  const handleNodesChange: OnNodesChange<GlassFlowNode> = useCallback(
+    (changes) => {
+      const safeChanges = changes.filter(
+        (change) => change.type !== "remove" && change.type !== "select"
+      );
+      if (safeChanges.length > 0) {
+        rawOnNodesChange(safeChanges);
+      }
+    },
+    [rawOnNodesChange]
+  );
+
+  useEffect(() => {
+    setNodes((prevNodes) => {
+      let changed = false;
+      const nextNodes = prevNodes.map((node) => {
+        const nodeId = node.id as LangGraphNodeId;
+        const runtime = snapshot.nodes[nodeId];
+        const isSelected = inspectedNodeId === nodeId;
+        if (
+          node.data.status === runtime.status &&
+          node.data.latencyMs === runtime.latencyMs &&
+          node.data.toolSummary === runtime.toolSummary &&
+          node.data.isSelected === isSelected
+        ) {
+          return node;
+        }
+        changed = true;
+        return {
+          ...node,
+          data: {
+            ...node.data,
+            status: runtime.status,
+            latencyMs: runtime.latencyMs,
+            toolSummary: runtime.toolSummary,
+            isSelected,
+          },
+        };
+      });
+      return changed ? nextNodes : prevNodes;
     });
-  }, [snapshot.nodes, inspectedNodeId]);
+  }, [snapshot.nodes, inspectedNodeId, setNodes]);
 
   const edges: Edge[] = useMemo(() => {
     const makeEdge = (
@@ -317,6 +381,7 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
         id,
         source,
         target,
+        deletable: false,
         sourceHandle: options?.sourceHandle ?? "bottom",
         targetHandle: options?.targetHandle ?? "top",
         type: options?.type,
@@ -334,7 +399,22 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
       };
     };
 
-    return [
+    const showMcpToChart =
+      (snapshot.activeEdge?.source === "mcp_fetch" &&
+        snapshot.activeEdge?.target === "build_chart_spec") ||
+      snapshot.traversedEdges.includes("mcp_fetch->build_chart_spec");
+
+    const showToolsToGenerate =
+      (snapshot.activeEdge?.source === "execute_tools" &&
+        snapshot.activeEdge?.target === "generate_response") ||
+      snapshot.traversedEdges.includes("execute_tools->generate_response");
+
+    const showToolsToChart =
+      (snapshot.activeEdge?.source === "execute_tools" &&
+        snapshot.activeEdge?.target === "build_chart_spec") ||
+      snapshot.traversedEdges.includes("execute_tools->build_chart_spec");
+
+    const baseEdges: Edge[] = [
       makeEdge("e-classify-retrieve", "classify_intent", "retrieve_context"),
       makeEdge("e-retrieve-grade", "retrieve_context", "grade_relevance"),
       makeEdge("e-grade-rewrite", "grade_relevance", "classify_intent", {
@@ -344,17 +424,37 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
         targetHandle: "rewrite-in",
         type: "rewriteLoop",
       }),
-      makeEdge("e-grade-tools", "grade_relevance", "execute_tools", { label: "MCP / API" }),
+      makeEdge("e-grade-tools", "grade_relevance", "execute_tools", { label: "Tools" }),
+      makeEdge("e-tools-mcp", "execute_tools", "mcp_fetch", { label: "MCP" }),
+      makeEdge("e-tools-apis", "execute_tools", "ecology_apis", { label: "API" }),
       makeEdge("e-grade-chart", "grade_relevance", "build_chart_spec", { label: "Chart" }),
       makeEdge("e-grade-generate", "grade_relevance", "generate_response"),
-      makeEdge("e-tools-chart", "execute_tools", "build_chart_spec", {
+      makeEdge("e-apis-chart", "ecology_apis", "build_chart_spec", {
         sourceHandle: "to-chart",
         targetHandle: "from-tools",
       }),
-      makeEdge("e-tools-generate", "execute_tools", "generate_response"),
+      makeEdge("e-mcp-generate", "mcp_fetch", "generate_response"),
+      makeEdge("e-apis-generate", "ecology_apis", "generate_response"),
       makeEdge("e-chart-generate", "build_chart_spec", "generate_response"),
       makeEdge("e-generate-finalize", "generate_response", "validate_and_finalize"),
     ];
+
+    if (showMcpToChart) {
+      baseEdges.push(
+        makeEdge("e-mcp-chart", "mcp_fetch", "build_chart_spec", {
+          sourceHandle: "to-chart",
+          targetHandle: "from-tools",
+        })
+      );
+    }
+    if (showToolsToGenerate) {
+      baseEdges.push(makeEdge("e-tools-generate", "execute_tools", "generate_response"));
+    }
+    if (showToolsToChart) {
+      baseEdges.push(makeEdge("e-tools-chart", "execute_tools", "build_chart_spec"));
+    }
+
+    return baseEdges;
   }, [snapshot, prefersReducedMotion]);
 
   const fitAllNodes = useCallback(
@@ -369,7 +469,7 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
     [chatCollapsed, setViewport, prefersReducedMotion]
   );
 
-  // Keep all 7 nodes framed within the unobstructed canvas whenever layout or window size changes.
+  // Keep all graph nodes framed within the unobstructed canvas whenever layout or window size changes.
   useEffect(() => {
     if (!autoFit) {
       return;
@@ -396,6 +496,7 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
       <ReactFlow
         nodes={nodes}
         edges={edges}
+        onNodesChange={handleNodesChange}
         nodeTypes={NODE_TYPES}
         edgeTypes={EDGE_TYPES}
         onInit={() => fitAllNodes(0)}
@@ -405,22 +506,39 @@ function LiveGraphCanvasInner({ snapshot, chatCollapsed }: LiveGraphCanvasProps)
             setAutoFit(false);
           }
         }}
+        deleteKeyCode={null}
+        selectionKeyCode={null}
+        multiSelectionKeyCode={null}
+        nodesDraggable={false}
+        nodesConnectable={false}
+        elementsSelectable={false}
         minZoom={0.4}
         maxZoom={1.5}
         proOptions={{ hideAttribution: true }}
       >
         <Background gap={26} size={1} color="rgba(15, 23, 42, 0.08)" />
         <Controls
-          position="top-right"
+          position="top-left"
           showInteractive={false}
-          onFitView={handleFitView}
-          className="!top-20 !right-4 !rounded-2xl !border !border-white/70 !bg-white/75 !shadow-md !backdrop-blur-md"
-        />
+          showFitView={false}
+          className="!top-20 !left-4 !rounded-2xl !border !border-white/70 !bg-white/75 !shadow-md !backdrop-blur-md"
+        >
+          <ControlButton
+            className="react-flow__controls-fitview"
+            onClick={handleFitView}
+            title="fit view"
+            aria-label="fit view"
+          >
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 30" aria-hidden="true">
+              <path d="M3.692 4.63c0-.53.4-.938.939-.938h5.215V0H4.708C2.13 0 0 2.054 0 4.63v5.216h3.692V4.631zM27.354 0h-5.2v3.692h5.17c.53 0 .984.4.984.939v5.215H32V4.631A4.624 4.624 0 0027.354 0zm.954 24.83c0 .532-.4.94-.939.94h-5.215v3.768h5.215c2.577 0 4.631-2.13 4.631-4.707v-5.139h-3.692v5.139zm-23.677.94c-.531 0-.939-.4-.939-.94v-5.138H0v5.139c0 2.577 2.13 4.707 4.708 4.707h5.138V25.77H4.631z" />
+            </svg>
+          </ControlButton>
+        </Controls>
       </ReactFlow>
 
-      {/* Bottom-right floating Node State-Diff Inspector */}
+      {/* Bottom-left floating Node State-Diff Inspector */}
       <aside
-        className="glass-chrome fixed bottom-4 right-4 z-10 hidden w-80 p-4 md:block"
+        className="glass-chrome fixed bottom-4 left-4 z-10 hidden w-80 p-4 md:block"
         data-testid="node-state-inspector"
       >
         <div className="mb-2 flex items-center justify-between gap-2">

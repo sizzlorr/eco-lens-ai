@@ -20,6 +20,7 @@ from app.agent.llm import (
     CloudAgentLLMClient,
     clear_gemini_cooldowns,
     extract_json_payload,
+    extract_openrouter_message_text,
     supports_thinking_budget_zero,
 )
 from app.agent.memory import (
@@ -525,3 +526,102 @@ def test_cloud_llm_stream_midstream_503_recovers_gracefully_when_no_fallback_suc
         "Partial answer. ",
         "\n\n*(Stream interrupted by temporary upstream overload.)*",
     ]
+
+
+def test_openrouter_extract_helpers_handle_none_blocks_and_reasoning() -> None:
+    assert extract_json_payload(None) == ""
+    assert extract_openrouter_message_text({"choices": [{"message": {"content": None}}]}) == ""
+    assert (
+        extract_openrouter_message_text(
+            {
+                "choices": [
+                    {"message": {"content": [{"type": "text", "text": '{"grade":"sufficient"}'}]}}
+                ]
+            }
+        )
+        == '{"grade":"sufficient"}'
+    )
+    assert (
+        extract_openrouter_message_text(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": None,
+                            "reasoning": 'Thinking... {"grade":"sufficient"}',
+                        }
+                    }
+                ]
+            }
+        )
+        == 'Thinking... {"grade":"sufficient"}'
+    )
+
+
+def test_openrouter_structured_retries_when_first_content_is_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorded_payloads: list[dict[str, Any]] = []
+
+    class _FakeResp:
+        def __init__(self, payload: dict[str, Any]) -> None:
+            self._payload = payload
+
+        def raise_for_status(self) -> None:
+            return None
+
+        def json(self) -> dict[str, Any]:
+            return self._payload
+
+    class _FakeAsyncClient:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def __aenter__(self) -> "_FakeAsyncClient":
+            return self
+
+        async def __aexit__(self, *_args: Any) -> None:
+            return None
+
+        async def post(self, _url: str, *, headers: Any, json: dict[str, Any]) -> _FakeResp:
+            del headers
+            recorded_payloads.append(json)
+            if len(recorded_payloads) == 1:
+                return _FakeResp({"choices": [{"message": {"content": None}}]})
+            return _FakeResp(
+                {
+                    "choices": [
+                        {
+                            "message": {
+                                "content": (
+                                    '{"grade":"sufficient","refined_query":"",'
+                                    '"missing_storage_tier":false,"reasoning":"ok"}'
+                                )
+                            }
+                        }
+                    ]
+                }
+            )
+
+    monkeypatch.setattr("app.agent.llm.httpx.AsyncClient", _FakeAsyncClient)
+
+    client = CloudAgentLLMClient(
+        Settings(
+            gemini_api_key="",
+            openrouter_api_key="or-test-key",
+            openrouter_model="google/gemini-2.5-flash",
+        )
+    )
+    grade = asyncio.run(
+        client.generate_structured(
+            system_prompt="Grade",
+            user_prompt="Query",
+            response_model=RelevanceGrade,
+            max_output_tokens=1024,
+        )
+    )
+    assert grade.grade == "sufficient"
+    assert len(recorded_payloads) == 2
+    assert recorded_payloads[0]["response_format"] == {"type": "json_object"}
+    assert "response_format" not in recorded_payloads[1]
+    assert recorded_payloads[1]["max_tokens"] >= 3072

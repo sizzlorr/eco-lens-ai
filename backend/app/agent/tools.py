@@ -46,41 +46,39 @@ _BLOCK_HTML_TAGS = frozenset(
     }
 )
 _HTML_DETECT_RE = re.compile(r"<\s*(?:!doctype|html|body|div|p)\b", re.IGNORECASE)
-_ALLOWED_ENERGY_CHARTS_COUNTRIES = frozenset(
-    {
-        "de",
-        "fr",
-        "pl",
-        "es",
-        "it",
-        "nl",
-        "se",
-        "at",
-        "ch",
-        "be",
-        "dk",
-        "no",
-        "cz",
-        "pt",
-        "fi",
-        "ie",
-        "hu",
-        "ro",
-        "bg",
-        "gr",
-        "hr",
-        "si",
-        "sk",
-        "lt",
-        "lv",
-        "ee",
-        "eu",
-    }
-)
+_ALLOWED_ENERGY_CHARTS_COUNTRIES: dict[str, str] = {
+    "de": "Germany",
+    "fr": "France",
+    "pl": "Poland",
+    "es": "Spain",
+    "it": "Italy",
+    "nl": "Netherlands",
+    "se": "Sweden",
+    "at": "Austria",
+    "ch": "Switzerland",
+    "be": "Belgium",
+    "dk": "Denmark",
+    "no": "Norway",
+    "cz": "Czechia",
+    "pt": "Portugal",
+    "fi": "Finland",
+    "ie": "Ireland",
+    "hu": "Hungary",
+    "ro": "Romania",
+    "bg": "Bulgaria",
+    "gr": "Greece",
+    "hr": "Croatia",
+    "si": "Slovenia",
+    "sk": "Slovakia",
+    "lt": "Lithuania",
+    "lv": "Latvia",
+    "ee": "Estonia",
+    "eu": "European Union",
+}
 _SIGNAL_LABELS: dict[int, str] = {
-    0: "high fossil share (avoid charging if flexible)",
-    1: "moderate renewable share",
-    2: "high renewable share (optimal clean charging window)",
+    0: "high fossil-fuel share; delaying flexible charging until a cleaner window is recommended",
+    1: "moderate renewable share; average charging conditions",
+    2: "high renewable share; optimal clean-energy charging window",
 }
 
 
@@ -301,6 +299,7 @@ class PolicyGatedToolRunner:
         code = country_code.strip().lower()
         if code not in _ALLOWED_ENERGY_CHARTS_COUNTRIES:
             code = "de"
+        country_name = _ALLOWED_ENERGY_CHARTS_COUNTRIES[code]
         url = f"https://api.energy-charts.info/signal?country={code}"
         raw_text = await safe_https_get(url, timeout_seconds=self._settings.tool_timeout_seconds)
         parsed = json.loads(raw_text)
@@ -310,13 +309,14 @@ class PolicyGatedToolRunner:
         latest_share = shares[-1] if shares else None
         latest_signal = int(signals[-1]) if signals else None
         signal_desc = (
-            _SIGNAL_LABELS.get(latest_signal, f"signal={latest_signal}")
+            _SIGNAL_LABELS.get(latest_signal, "grid status unavailable")
             if latest_signal is not None
-            else "unavailable"
+            else "grid status unavailable"
         )
+        share_text = f"{latest_share}% renewable generation" if latest_share is not None else "N/A"
         summary_text = (
-            f"Fraunhofer Energy-Charts Grid ({code.upper()}): "
-            f"renewable_share={latest_share}%, grid_signal={latest_signal} ({signal_desc})."
+            f"Live electricity grid for {country_name} ({code.upper()}): "
+            f"{share_text} — {signal_desc} (source: Fraunhofer ISE Energy-Charts)."
         )
         wrapped = wrap_untrusted_content("tool_output", summary_text, source=url)
         return ToolExecutionResult(
