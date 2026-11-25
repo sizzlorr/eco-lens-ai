@@ -1,7 +1,7 @@
 # EcoLensAI — Session Summary & Handoff
 
 **Updated:** 2026-11-25  
-**Current Phase:** Phases 1–4 complete & verified; **Phase 5 (Docker Hardening, CI/CD `linux/arm64`, Raspberry Pi Deployment)** is next.
+**Current Phase:** Phases 1–5 complete & verified.
 
 ---
 
@@ -12,7 +12,7 @@
 - `doc/IMPLEMENTATION_PLAN.md` — 5-phase implementation roadmap.
 - `doc/DESIGN_SYSTEM.md` — Single unified light Apple PER Pure CSS Liquid Glass design system (Tailwind v4, full-page `100vw × 100vh` 7-node live canvas + floating Liquid Glass chat panel).
 - `doc/TROUBLESHOOTING.md` — Running log of runtime/integration errors, root causes, and fixes (Entries #1–#8).
-- `doc/pdf-storege/` — Local Apple PER PDFs (exact directory spelling).
+- `doc/pdf-storage/` — Local Apple PER PDFs (exact directory spelling).
 
 ---
 
@@ -24,7 +24,7 @@
 | **Phase 2** | Auth (Argon2id + 15-min JWT + `HttpOnly` refresh cookies), RBAC, Audit Logs & 3-Stage PER PDF Ingestion (`iphone-17.pdf`, `iphone-air.pdf`, `iphone-duo.pdf` indexed in NeonDB `dev`) | Complete |
 | **Phase 3** | 7-Node LangGraph `StateGraph`, Hybrid RRF + neighbor expansion, SSRF-gated MCP/Open Ecology APIs, Recharts `chart_spec` builder, Sliding-Window Memory & POST SSE | Complete |
 | **Phase 4** | React + TypeScript SPA (`frontend/`), Pure CSS Liquid Glass UI, React Flow live 7-node visualizer, SafeMarkdown citations, SourcesDrawer, Recharts & AdminConsole | Complete |
-| **Phase 5** | Container Hardening (`read_only: true`, `< 600 MB` RAM), `nginxinc/nginx-unprivileged:alpine` proxy, CI/CD (`linux/arm64` → `ghcr.io`), `cloudflared` tunnel & `scripts/portfolio-app.sh` | **Not Started (Next)** |
+| **Phase 5** | Container Hardening (`read_only: true`, `< 600 MB` RAM), `nginxinc/nginx-unprivileged:alpine` proxy, CI/CD (`linux/arm64` → `ghcr.io`), `cloudflared` tunnel & `scripts/portfolio-app.sh` | **Complete** |
 
 ---
 
@@ -90,15 +90,28 @@
   - `npm test` → **passed** (`4` test files, `10` tests passed in Vitest)
   - `npm run build` → **passed** (`tsc -b && vite build` produced `dist/`)
 
+- **Containers & Phase 5 (`docker-compose`, `buildx`):**
+  - `bash -n scripts/portfolio-app.sh` → **passed**
+  - `docker compose config --quiet` → **passed**
+  - `docker buildx build --platform linux/arm64 -f backend/Dockerfile backend` → **passed** (`34.6s`, verified `mcp_server_fetch`)
+  - `docker buildx build --platform linux/arm64 -f frontend/Dockerfile .` → **passed** (`17.6s`)
+  - Containerized `dev` smoke test (`BACKEND_HOST_PORT=18000` due to pre-existing local dev uvicorn on `:8000`):
+    - `backend` (`154.6 MiB / 384 MiB`) and `proxy` (`4.754 MiB / 64 MiB`) healthy; total ~`159.4 MiB` (`< 600 MB` cap)
+    - `GET /api/v1/health` direct & via Nginx proxy → `{"status":"ok","database":"connected","environment":"dev"}`
+    - `HEAD /` via Nginx → `200 OK` with `CSP`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`
+    - Non-root (`uid=10001(appuser)`), `read_only: true` (`/app/ro-test` blocked), and `mcp_server_fetch` import verified
+
 ---
 
-## 6. Next Steps for the New Session
+## 6. Phase 5 Deliverables & Raspberry Pi Readiness
 
-1. *(Recommended first step)* Review `git diff` / commit the working-tree fixes from Phase 3–4 before starting Phase 5.
-2. **Implement Phase 5 — Container Hardening, CI/CD & Raspberry Pi Deployment:**
-   - `backend/Dockerfile` (`linux/arm64`, non-root user, pre-installed pinned `mcp-server-fetch`, `read_only: true` compatible).
-   - `frontend/Dockerfile` & `proxy/nginx.conf` (`nginxinc/nginx-unprivileged:alpine`, static SPA + `/api/*` proxy with `proxy_buffering off` for SSE, strict `CSP`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`).
-   - `docker-compose.yml` (`dev` & `prod` profiles, `read_only: true`, `tmpfs: [/tmp]`, `cap_drop: [ALL]`, `no-new-privileges: true`, `< 600 MB` RAM `mem_limit`/`cpus`, isolated bridge network, `json-file` log rotation `10m`/`3`, `cloudflared` Quick Tunnel).
-   - `.github/workflows/ci-cd.yml` (backend + frontend checks, Docker Buildx `linux/arm64` → `ghcr.io`).
-   - `scripts/portfolio-app.sh` (`up`/`down` printing `*.trycloudflare.com` URL) & `Makefile`.
-   - Verify with `docker compose config --quiet`, `docker buildx build --platform linux/arm64`, and smoke test (`curl -fsS http://localhost:8000/api/v1/health`).
+- **Phase 5 Files Added/Updated:**
+  - `backend/Dockerfile`, `backend/.dockerignore`, `.dockerignore`
+  - `frontend/Dockerfile`, `proxy/nginx.conf`, `proxy/security_headers.conf`
+  - `docker-compose.yml`, `.env.example` (registry/port defaults)
+  - `.github/workflows/ci-cd.yml` (CI checks + `linux/arm64` Buildx push to `ghcr.io`)
+  - `scripts/portfolio-app.sh`, `Makefile`, `README.md`
+- **Before Pi Public Demo (`./scripts/portfolio-app.sh up`):**
+  - Set `APP_ENV=prod`, `COOKIE_SECURE=true`, `ALLOW_PUBLIC_SIGNUP=false`, strong `JWT_SECRET_KEY`/`IP_HASH_SALT`, and `GHCR_OWNER` in `.env` (`chmod 600 .env`).
+  - Run `alembic upgrade head`, `python -m app.agent.setup_checkpointer`, and PER PDF ingestion against NeonDB `prod`.
+  - Confirm daily/monthly spend caps on Gemini and OpenRouter API keys.

@@ -1,0 +1,98 @@
+x-logging: &default-logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+services:
+  backend:
+    image: ${BACKEND_IMAGE:-ghcr.io/${GHCR_OWNER:-ecolensai}/ecolensai-backend:${IMAGE_TAG:-latest}}
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    profiles: ["dev", "prod"]
+    env_file:
+      - .env
+    ports:
+      - "127.0.0.1:${BACKEND_HOST_PORT:-8000}:8000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 384m
+    cpus: 1.0
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ecolens_net
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/health', timeout=4).read()",
+        ]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+  proxy:
+    image: ${PROXY_IMAGE:-ghcr.io/${GHCR_OWNER:-ecolensai}/ecolensai-proxy:${IMAGE_TAG:-latest}}
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    profiles: ["dev", "prod"]
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:${PROXY_HOST_PORT:-8080}:8080"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64m
+    cpus: 0.5
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ecolens_net
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    profiles: ["prod"]
+    command: ["tunnel", "--no-autoupdate", "--url", "http://proxy:8080"]
+    depends_on:
+      proxy:
+        condition: service_healthy
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 96m
+    cpus: 0.5
+    restart: unless-stopped
+    logging: *default-logging
+    networks:
+      - ecolens_net
+
+networks:
+  ecolens_net:
+    driver: bridge

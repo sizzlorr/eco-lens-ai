@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+.DS_Store
+.idea
+.vscode
+backend/
+doc/
+scripts/
+frontend/node_modules/
+frontend/dist/
+frontend/.vite/
+*.log
