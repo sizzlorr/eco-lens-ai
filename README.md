@@ -7,7 +7,8 @@ EcoLensAI is a stateful AI sustainability copilot built on official **Apple Prod
 ## Architecture Overview
 
 - **Backend (`backend/`):** Python 3.12, async FastAPI, 7-node LangGraph `StateGraph` (`classify_intent` → `retrieve_context` → `grade_relevance` → `execute_tools` / `build_chart_spec` → `generate_response` → `validate_and_finalize`), POST SSE streaming, Argon2id + 15-min JWT + `HttpOnly` refresh cookie auth, and a 3-stage PER PDF ingestion pipeline (`PyMuPDF4LLM` + Gemini structured extraction + `gemini-embedding-001` 768-dim L2-normalized vectors).
-- **Frontend (`frontend/`):** React 19, TypeScript, Vite 7, Tailwind CSS v4, `@xyflow/react`, Recharts, Zod, and `react-markdown` (no `rehype-raw`, `https://`-only links).
+- **External Tools & Caching:** Post-DNS SSRF-gated **MCP** (`mcp-server-fetch` for `apple.com/environment/*`, 30-min bounded in-memory TTL cache) and direct **Ecology REST APIs** (Fraunhofer ISE **Energy-Charts API v2** `/v2/signal` across 38 European countries with current interval, daily average, and peak clean charging window, plus **Open-Meteo** Air Quality & Solar with a 10-min bounded in-memory TTL cache).
+- **Frontend (`frontend/`):** React 19, TypeScript, Vite 7, Tailwind CSS v4, live **9-node** `@xyflow/react` workflow canvas (`Tools` → `MCP Fetch` / `Ecology APIs`), Recharts, Zod, and `react-markdown` (no `rehype-raw`, `https://`-only links).
 - **Database (`NeonDB`):** Serverless PostgreSQL (`sslmode=require`) with separate `dev` and `prod` branches, `document_chunks`, `product_lca_metrics`, `users`, `refresh_tokens`, `audit_logs`, `chat_sessions`, and LangGraph `AsyncPostgresSaver` checkpoints.
 - **Raspberry Pi Edge Deployment (`linux/arm64`):** Stateless hardened containers (`read_only: true`, `cap_drop: [ALL]`, `no-new-privileges: true`, `< 600 MB` total RAM cap across `backend`, `proxy`, and `cloudflared` Quick Tunnel).
 
