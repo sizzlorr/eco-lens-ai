@@ -23,7 +23,13 @@ class SsrfBlockedError(Exception):
 _ALLOWED_HOSTS: dict[str, tuple[str, ...]] = {
     "apple.com": ("/environment",),
     "www.apple.com": ("/environment",),
-    "api.energy-charts.info": ("/signal", "/ren_share_forecast"),
+    "api.energy-charts.info": (
+        "/v2/signal",
+        "/v2/ren_share_forecast",
+        "/v2/ren_share_daily_avg",
+        "/signal",
+        "/ren_share_forecast",
+    ),
     "air-quality-api.open-meteo.com": ("/v1/air-quality",),
     "api.open-meteo.com": ("/v1/",),
 }

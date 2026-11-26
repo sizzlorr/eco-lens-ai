@@ -164,3 +164,15 @@ Tracks notable runtime, build, and integration errors encountered during develop
 - **Fix & Prevention:**
   - Switched `LiveGraphCanvas` to `useNodesState` + filtered `onNodesChange` (applying `"dimensions"` updates to `node.measured` while filtering out `"remove"` and `"select"`), added `initialWidth` / `initialHeight` (`GRAPH_NODE_WIDTH` / `GRAPH_NODE_HEIGHT`), and preserved object identity for untouched nodes and `...node` (including `measured`) for updated nodes in `setNodes`.
   - Added a multi-step `rerender` visibility regression test in `frontend/src/tests/context_and_graph.test.tsx` asserting every `rf__node-*` wrapper stays `visibility: visible`.
+
+---
+
+## 13. NeonDB auto-suspend causes `psycopg.errors.AdminShutdown` in LangGraph `AsyncPostgresSaver`
+
+- **Date / Component:** 2026-11-26 — `backend/app/agent/checkpointer.py`, `backend/app/db/session.py`
+- **Problem:** Chat SSE requests failed at `graph.astream()` → `checkpointer.aget_tuple()` with `psycopg.errors.AdminShutdown: terminating connection due to administrator command` (`chat_sse_stream_error`) after NeonDB compute suspended idle connections.
+- **Root Cause:** `init_checkpointer` created `psycopg_pool.AsyncConnectionPool` with `min_size=1`, no `check=AsyncConnectionPool.check_connection` pre-ping callback, and default `max_idle=600.0` / `max_lifetime=3600.0`, exceeding NeonDB's 5-minute serverless auto-suspend timeout. Borrowed connections appeared open locally until `aget_tuple` executed on the terminated server socket.
+- **Fix & Prevention:**
+  - Updated `init_checkpointer` in `backend/app/agent/checkpointer.py` to set `min_size=0`, `check=AsyncConnectionPool.check_connection`, `max_idle=180.0`, `max_lifetime=240.0`, `timeout >= 10.0`, TCP keepalives (`keepalives=1`, `keepalives_idle=30`, `keepalives_interval=10`, `keepalives_count=3`), and `connect_timeout >= 10`.
+  - Updated `get_engine` in `backend/app/db/session.py` to set `pool_recycle=240` and `connect_timeout >= 10`.
+  - Added unit regression test `test_init_checkpointer_configures_neondb_health_check_and_timeouts` in `backend/tests/test_checkpointer.py`.

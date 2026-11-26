@@ -28,8 +28,8 @@ def get_engine(settings: Settings | None = None) -> AsyncEngine:
             pool_pre_ping=True,
             pool_size=cfg.db_pool_min_size,
             max_overflow=max_overflow,
-            pool_recycle=300,
-            connect_args={"connect_timeout": int(cfg.db_query_timeout_seconds)},
+            pool_recycle=240,
+            connect_args={"connect_timeout": max(10, int(cfg.db_query_timeout_seconds))},
         )
         _session_factory = async_sessionmaker(
             bind=_engine,

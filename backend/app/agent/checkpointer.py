@@ -26,10 +26,23 @@ async def init_checkpointer(settings: Settings | None = None) -> AsyncPostgresSa
     cfg = settings or get_settings()
     _pool = AsyncConnectionPool(
         conninfo=cfg.psycopg_direct_url,
-        min_size=1,
+        min_size=0,
         max_size=max(2, cfg.db_pool_min_size + 2),
         open=False,
-        kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        check=AsyncConnectionPool.check_connection,
+        max_idle=180.0,
+        max_lifetime=240.0,
+        timeout=max(10.0, cfg.db_query_timeout_seconds * 2),
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,
+            "row_factory": dict_row,
+            "connect_timeout": max(10, int(cfg.db_query_timeout_seconds)),
+            "keepalives": 1,
+            "keepalives_idle": 30,
+            "keepalives_interval": 10,
+            "keepalives_count": 3,
+        },
     )
     await _pool.open()
     _saver = AsyncPostgresSaver(conn=_pool)  # type: ignore[arg-type]

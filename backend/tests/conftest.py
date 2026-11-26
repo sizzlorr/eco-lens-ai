@@ -1,13 +1,22 @@
 """Shared pytest fixtures for offline backend unit tests."""
 
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Iterator
 
 import pytest
 from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
+from app.agent.tools import clear_tool_cache
 from app.core.config import Settings
 from app.main import create_app
+
+
+@pytest.fixture(autouse=True)
+def _reset_external_tool_cache() -> Iterator[None]:
+    """Ensure module-level external tool TTL cache never leaks across unit tests."""
+    clear_tool_cache()
+    yield
+    clear_tool_cache()
 
 
 @pytest.fixture

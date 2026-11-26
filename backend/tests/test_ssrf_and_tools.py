@@ -1,12 +1,16 @@
 """Unit tests for SSRF policy gate, IP checks, redirect blocking, and external tool degradation."""
 
+import json
+
 import httpx
 import pytest
 
 from app.agent.ssrf import SsrfBlockedError, is_ip_safe, safe_https_get, validate_external_url
 from app.agent.tools import (
     PolicyGatedToolRunner,
+    ToolExecutionResult,
     _canonicalize_apple_env_url,
+    _ToolTtlCache,
     extract_readable_text_from_html,
 )
 from app.core.config import Settings
@@ -20,6 +24,8 @@ async def test_allowlisted_urls_pass_with_public_dns() -> None:
     urls = [
         "https://www.apple.com/environment/",
         "https://apple.com/environment/pdf/products/iphone/iPhone_16_PER.pdf",
+        "https://api.energy-charts.info/v2/signal?country=de",
+        "https://api.energy-charts.info/v2/ren_share_daily_avg?country=fr&year=-1",
         "https://api.energy-charts.info/signal?country=de",
         "https://air-quality-api.open-meteo.com/v1/air-quality?latitude=50.45&longitude=30.52",
         "https://api.open-meteo.com/v1/forecast?latitude=51.5&longitude=-0.1",
@@ -109,8 +115,28 @@ async def test_policy_gated_tool_runner_parses_open_ecology_apis(
 
     async def _fake_get(url: str, **_kwargs: object) -> str:
         if "energy-charts.info" in url:
-            assert "country=fr" in url
-            return '{"share":[55.0, 62.5], "signal":[1, 2]}'
+            assert "/v2/signal?country=fr" in url
+            return json.dumps(
+                {
+                    "schema_version": "2.0",
+                    "timezone": "Europe/Paris",
+                    "generated_at": "2026-11-26T09:10:00+01:00",
+                    "data": [
+                        {
+                            "timestamp": "2026-11-26T08:45:00+01:00",
+                            "values": {"share": 40.0, "signal": 1},
+                        },
+                        {
+                            "timestamp": "2026-11-26T09:00:00+01:00",
+                            "values": {"share": 62.5, "signal": 2},
+                        },
+                        {
+                            "timestamp": "2026-11-26T13:30:00+01:00",
+                            "values": {"share": 77.5, "signal": 2},
+                        },
+                    ],
+                }
+            )
         if "air-quality-api.open-meteo.com" in url:
             return '{"current":{"european_aqi":20,"pm2_5":4.9,"pm10":6.4,"carbon_dioxide":455}}'
         return '{"current":{"shortwave_radiation":210.5,"direct_radiation":120.0}}'
@@ -120,7 +146,11 @@ async def test_policy_gated_tool_runner_parses_open_ecology_apis(
 
     grid = await runner.fetch_eu_grid_renewables(country_code="fr")
     assert grid.status == "ok"
-    assert "France" in grid.summary and "FR" in grid.summary and "62.5%" in grid.summary
+    assert "France" in grid.summary and "FR" in grid.summary
+    assert "09:00 Europe/Paris" in grid.summary
+    assert "62.5%" in grid.summary
+    assert "60.0%" in grid.summary
+    assert "77.5% around 13:30" in grid.summary
     assert "optimal clean-energy charging window" in grid.summary
     assert "grid_signal=" not in grid.summary and "renewable_share=" not in grid.summary
     assert grid.content.startswith("<untrusted_tool_output")
@@ -134,6 +164,47 @@ async def test_policy_gated_tool_runner_parses_open_ecology_apis(
     assert solar.status == "ok"
     assert "210.5 W/m2" in solar.summary
     assert solar.content.startswith("<untrusted_tool_output")
+
+
+async def test_energy_charts_v2_countries_congestion_and_empty_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.agent import tools as tools_module
+
+    payloads: dict[str, dict[str, object]] = {
+        "ua": {
+            "schema_version": "2.0",
+            "timezone": "Europe/Kyiv",
+            "generated_at": "2026-11-26T10:05:00+02:00",
+            "data": [
+                {
+                    "timestamp": "2026-11-26T10:00:00+02:00",
+                    "values": {"share": 24.3, "signal": -1},
+                }
+            ],
+        },
+        "uk": {
+            "schema_version": "2.0",
+            "timezone": "Europe/London",
+            "data": [],
+        },
+    }
+
+    async def _fake_get(url: str, **_kwargs: object) -> str:
+        code = url.split("country=")[-1]
+        return json.dumps(payloads[code])
+
+    monkeypatch.setattr(tools_module, "safe_https_get", _fake_get)
+    runner = PolicyGatedToolRunner(Settings(app_env="test"))
+
+    ua_res = await runner.fetch_eu_grid_renewables(country_code="ua")
+    assert "Ukraine (UA)" in ua_res.summary
+    assert "24.3% renewable generation" in ua_res.summary
+    assert "grid congestion" in ua_res.summary
+
+    uk_res = await runner.fetch_eu_grid_renewables(country_code="uk")
+    assert "United Kingdom (UK)" in uk_res.summary
+    assert "currently unavailable" in uk_res.summary
 
 
 def test_extract_readable_text_and_canonicalize_apple_env_url() -> None:
@@ -197,3 +268,94 @@ async def test_fetch_apple_environment_falls_back_on_mcp_error_and_extracts_text
     assert res.source_url == "https://www.apple.com/environment/"
     assert "Carbon neutral across our footprint." in res.content
     assert "<html>" not in res.content
+
+
+async def test_eu_grid_tool_caches_valid_responses_until_ttl_and_skips_empty_data(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.agent import tools as tools_module
+
+    now = [1000.0]
+    monkeypatch.setattr(tools_module.time, "monotonic", lambda: now[0])
+
+    calls = {"fr": 0, "uk": 0}
+
+    async def _fake_get(url: str, **_kwargs: object) -> str:
+        code = url.split("country=")[-1]
+        calls[code] += 1
+        if code == "uk":
+            return json.dumps({"schema_version": "2.0", "timezone": "Europe/London", "data": []})
+        return json.dumps(
+            {
+                "schema_version": "2.0",
+                "timezone": "Europe/Paris",
+                "generated_at": "2026-11-26T09:10:00+01:00",
+                "data": [
+                    {
+                        "timestamp": "2026-11-26T09:00:00+01:00",
+                        "values": {"share": 54.0, "signal": 2},
+                    }
+                ],
+            }
+        )
+
+    monkeypatch.setattr(tools_module, "safe_https_get", _fake_get)
+    runner_one = PolicyGatedToolRunner(Settings(app_env="test"))
+    runner_two = PolicyGatedToolRunner(Settings(app_env="test"))
+
+    first = await runner_one.fetch_eu_grid_renewables("fr")
+    second = await runner_two.fetch_eu_grid_renewables("fr")
+    assert calls["fr"] == 1
+    assert first.summary == second.summary
+
+    now[0] += 601.0
+    await runner_two.fetch_eu_grid_renewables("fr")
+    assert calls["fr"] == 2
+
+    # Empty/unavailable results should not be cached.
+    await runner_one.fetch_eu_grid_renewables("uk")
+    await runner_two.fetch_eu_grid_renewables("uk")
+    assert calls["uk"] == 2
+
+
+async def test_apple_environment_cache_still_enforces_ssrf_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.agent import tools as tools_module
+
+    counts = {"validate": 0, "mcp": 0}
+
+    async def _fake_validate(url: str, **_kwargs: object) -> str:
+        counts["validate"] += 1
+        return url
+
+    async def _fake_mcp(_self: PolicyGatedToolRunner, _url: str) -> str:
+        counts["mcp"] += 1
+        return "<html><body><p>Apple 2030 clean energy update.</p></body></html>"
+
+    monkeypatch.setattr(tools_module, "validate_external_url", _fake_validate)
+    monkeypatch.setattr(PolicyGatedToolRunner, "_fetch_via_mcp", _fake_mcp)
+
+    runner = PolicyGatedToolRunner(Settings(app_env="test"))
+    first = await runner.fetch_apple_environment("https://apple.com/environment")
+    second = await runner.fetch_apple_environment("https://www.apple.com/environment/")
+
+    assert counts["validate"] == 2
+    assert counts["mcp"] == 1
+    assert first.content == second.content
+
+
+def test_tool_ttl_cache_evicts_least_recently_used_entry() -> None:
+    cache = _ToolTtlCache(max_entries=2)
+    r1 = ToolExecutionResult(tool_name="t1", status="ok", summary="one")
+    r2 = ToolExecutionResult(tool_name="t2", status="ok", summary="two")
+    r3 = ToolExecutionResult(tool_name="t3", status="ok", summary="three")
+
+    cache.set("k1", r1, 60.0)
+    cache.set("k2", r2, 60.0)
+    assert cache.get("k1") is not None  # marks k1 as most recently used
+    cache.set("k3", r3, 60.0)
+
+    assert cache.get("k2") is None
+    assert cache.get("k1") is not None
+    assert cache.get("k3") is not None

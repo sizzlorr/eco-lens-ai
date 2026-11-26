@@ -36,7 +36,7 @@ export function SourcesDrawer({
 
   return (
     <div
-      className="fixed inset-0 z-30 flex justify-end bg-slate-900/15 backdrop-blur-[2px]"
+      className="fixed inset-0 z-30 flex justify-start bg-slate-900/15 backdrop-blur-[2px]"
       onClick={onClose}
       role="dialog"
       aria-modal="true"
