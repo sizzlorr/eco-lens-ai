@@ -13,6 +13,7 @@ from app.auth.dependencies import require_role
 from app.auth.schemas import UserPublic
 from app.auth.service import revoke_all_user_refresh_tokens
 from app.core.config import Settings, get_settings
+from app.core.rate_limit import limiter
 from app.db.models import (
     AuditLog,
     ChatSession,
@@ -29,6 +30,7 @@ from app.ingestion.schemas import (
     IngestResult,
     PdfSecurityError,
 )
+from app.ingestion.security_gate import MAX_PDF_BYTES
 from app.ingestion.service import IngestionService
 from app.services.audit import get_client_ip, record_audit_event
 
@@ -129,7 +131,27 @@ def _request_id(request: Request) -> str:
     return str(getattr(request.state, "request_id", "unknown"))
 
 
+async def _read_upload_bounded(upload: UploadFile, max_bytes: int = MAX_PDF_BYTES) -> bytes:
+    """Read an uploaded file in chunks while enforcing a strict max byte cap in memory."""
+    chunks: list[bytes] = []
+    total = 0
+    while True:
+        chunk = await upload.read(65_536)
+        if not chunk:
+            break
+        total += len(chunk)
+        if total > max_bytes:
+            raise PdfSecurityError(
+                "file_too_large",
+                f"PDF exceeds maximum allowed size of {max_bytes // (1024 * 1024)} MB",
+                status_code=413,
+            )
+        chunks.append(chunk)
+    return b"".join(chunks)
+
+
 @router.post("/documents", response_model=IngestResult, status_code=status.HTTP_201_CREATED)
+@limiter.limit("10/minute")
 async def upload_document(
     request: Request,
     file: Annotated[UploadFile, File(...)],
@@ -148,8 +170,8 @@ async def upload_document(
             detail="source_url must use https://",
         )
 
-    raw_bytes = await file.read()
     try:
+        raw_bytes = await _read_upload_bounded(file)
         return await ingestion_service.ingest_pdf(
             session,
             raw_bytes=raw_bytes,

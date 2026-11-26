@@ -47,11 +47,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     """Create and configure the FastAPI application."""
     cfg = settings or get_settings()
     configure_logging(cfg.log_level)
+    is_prod = cfg.app_env == "prod"
 
     application = FastAPI(
         title=cfg.app_name,
         version="0.1.0",
         lifespan=lifespan,
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
     )
     application.state.settings = cfg
     application.state.limiter = limiter

@@ -2,11 +2,18 @@
 
 import hashlib
 import hmac
+from functools import lru_cache
 
 from pwdlib import PasswordHash
 from pwdlib.hashers.argon2 import Argon2Hasher
 
 _password_hasher = PasswordHash((Argon2Hasher(),))
+
+
+@lru_cache(maxsize=1)
+def get_dummy_password_hash() -> str:
+    """Return a cached Argon2id hash used to equalize login latency for unknown emails."""
+    return _password_hasher.hash("ecolens-dummy-timing-equalization-password")
 
 
 def hash_password(password: str) -> str:

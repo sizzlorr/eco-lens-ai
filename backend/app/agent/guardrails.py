@@ -52,6 +52,15 @@ def wrap_untrusted_content(tag: str, content: str, *, source: str | None = None)
     """Wrap untrusted user or external tool text in XML-like delimiters, escaping closing tags."""
     safe_tag = re.sub(r"[^a-zA-Z0-9_]", "_", tag)
     closing = f"</untrusted_{safe_tag}>"
-    sanitized = content.replace(closing, f"</untrusted_{safe_tag}_escaped>")
-    attr = f' source="{source}"' if source else ""
+    sanitized = re.sub(
+        re.escape(closing),
+        f"</untrusted_{safe_tag}_escaped>",
+        content,
+        flags=re.IGNORECASE,
+    )
+    if source:
+        clean_source = re.sub(r"[\"'<>\r\n]", "", source)
+        attr = f' source="{clean_source}"' if clean_source else ""
+    else:
+        attr = ""
     return f"<untrusted_{safe_tag}{attr}>\n{sanitized}\n</untrusted_{safe_tag}>"

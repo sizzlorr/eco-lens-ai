@@ -1,5 +1,6 @@
 """End-to-end Admin PER PDF ingestion orchestrator."""
 
+import asyncio
 from uuid import UUID
 
 from sqlalchemy import select
@@ -52,7 +53,7 @@ class IngestionService:
     ) -> IngestResult:
         """Validate, extract, chunk, embed, and persist an Apple PER PDF atomically."""
         try:
-            validated = validate_pdf_bytes(raw_bytes)
+            validated = await asyncio.to_thread(validate_pdf_bytes, raw_bytes)
         except PdfSecurityError as exc:
             await record_audit_event(
                 session,
@@ -79,7 +80,7 @@ class IngestionService:
                 file_sha256=validated.file_sha256,
             )
 
-        track_a = extract_track_a_pymupdf4llm(raw_bytes)
+        track_a = await asyncio.to_thread(extract_track_a_pymupdf4llm, raw_bytes)
         track_b = await self._extractor.extract(raw_bytes, track_a)
         reconciled = reconcile_tracks(track_a, track_b, validated.page_count)
 

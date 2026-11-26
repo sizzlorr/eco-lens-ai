@@ -60,36 +60,48 @@ class Settings(BaseSettings):
     cors_origins: list[str] = Field(default_factory=lambda: ["http://localhost:5173"])
 
     # NeonDB PostgreSQL
-    database_url: str = "postgresql://postgres:postgres@localhost:5432/ecolens_dev"
-    database_url_direct: str = "postgresql://postgres:postgres@localhost:5432/ecolens_dev"
+    database_url: str = Field(
+        default="postgresql://postgres:postgres@localhost:5432/ecolens_dev",
+        repr=False,
+    )
+    database_url_direct: str = Field(
+        default="postgresql://postgres:postgres@localhost:5432/ecolens_dev",
+        repr=False,
+    )
     db_pool_min_size: int = 2
     db_pool_max_size: int = 10
     db_query_timeout_seconds: float = 5.0
 
     # Auth & Security
-    jwt_secret_key: str = "dev-insecure-jwt-secret-key-change-me-32chars"
+    jwt_secret_key: str = Field(
+        default="dev-insecure-jwt-secret-key-change-me-32chars",
+        repr=False,
+    )
     jwt_algorithm: str = "HS256"
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     cookie_secure: bool = False
     allow_public_signup: bool = False
-    ip_hash_salt: str = "dev-insecure-ip-hash-salt-change-me"
+    ip_hash_salt: str = Field(
+        default="dev-insecure-ip-hash-salt-change-me",
+        repr=False,
+    )
 
     # Dev Seed Accounts
     seed_admin_email: str = "admin@local.dev"
-    seed_admin_password: str = "AdminDevPassword123!"
+    seed_admin_password: str = Field(default="AdminDevPassword123!", repr=False)
     seed_user_email: str = "user@local.dev"
-    seed_user_password: str = "UserDevPassword123!"
+    seed_user_password: str = Field(default="UserDevPassword123!", repr=False)
 
     # Cloud LLMs & Embeddings
-    gemini_api_key: str = ""
+    gemini_api_key: str = Field(default="", repr=False)
     gemini_model: str = "gemini-3.6-flash"
     gemini_fallback_models: list[str] = Field(
         default_factory=lambda: ["gemini-3.5-flash", "gemini-3.5-flash-lite"]
     )
     gemini_embedding_model: str = "gemini-embedding-001"
     gemini_embedding_dim: int = 768
-    openrouter_api_key: str = ""
+    openrouter_api_key: str = Field(default="", repr=False)
     openrouter_model: str = "google/gemini-3.8-flash"
     openrouter_base_url: str = "https://openrouter.ai/api/v1"
 

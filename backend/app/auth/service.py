@@ -12,7 +12,7 @@ from app.auth.jwt import (
     hash_refresh_token,
 )
 from app.core.config import Settings
-from app.core.security import hash_ip, hash_password, verify_password
+from app.core.security import get_dummy_password_hash, hash_ip, hash_password, verify_password
 from app.db.models import ChatSession, RefreshToken, User
 from app.services.audit import record_audit_event
 
@@ -148,7 +148,13 @@ async def authenticate_user(
     normalized_email = email.strip().lower()
     user = await session.scalar(select(User).where(User.email == normalized_email))
 
-    if user is None or not user.is_active or not verify_password(password, user.hashed_password):
+    authenticated_user: User | None = None
+    if user is None or not user.is_active:
+        verify_password(password, get_dummy_password_hash())
+    elif verify_password(password, user.hashed_password):
+        authenticated_user = user
+
+    if authenticated_user is None:
         await record_audit_event(
             session,
             request_id=request_id,
@@ -163,7 +169,7 @@ async def authenticate_user(
 
     access_token, expires_in, raw_refresh, _ = await _issue_session_tokens(
         session,
-        user=user,
+        user=authenticated_user,
         settings=settings,
         ip_address=ip_address,
     )
@@ -171,12 +177,12 @@ async def authenticate_user(
         session,
         request_id=request_id,
         event_type="login_succeeded",
-        user_id=user.id,
+        user_id=authenticated_user.id,
         ip_address=ip_address,
         settings=settings,
     )
     await session.commit()
-    return user, access_token, expires_in, raw_refresh
+    return authenticated_user, access_token, expires_in, raw_refresh
 
 
 async def rotate_refresh_token(

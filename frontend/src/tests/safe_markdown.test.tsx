@@ -11,6 +11,7 @@ describe("SafeMarkdown XSS Guard & Citations Drawer", () => {
       'Safe report: [Apple PER](https://www.apple.com/environment/)',
       'Bad link: [Click](javascript:alert(1))',
       'Insecure link: [Http](http://example.com)',
+      '![tracking pixel](https://evil.example/pixel.png)',
       '<script>window.__xss=true</script>',
     ].join("\n\n");
 
@@ -22,6 +23,7 @@ describe("SafeMarkdown XSS Guard & Citations Drawer", () => {
 
     expect(screen.queryByRole("link", { name: "Click" })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "Http" })).not.toBeInTheDocument();
+    expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector("script")).toBeNull();
   });
 

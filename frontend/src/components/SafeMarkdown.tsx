@@ -91,6 +91,8 @@ export function SafeMarkdown({ content, onCitationClick, compact = false }: Safe
             }
             return <span className="text-[var(--text-secondary)]">{children}</span>;
           },
+          img: ({ alt }) =>
+            alt ? <span className="text-[var(--text-secondary)]">{alt}</span> : null,
           h1: ({ children }) => (
             <h1
               className={`${headingMargin} font-semibold text-[var(--text-primary)] ${
