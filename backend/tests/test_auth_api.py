@@ -73,6 +73,7 @@ async def test_register_forces_user_role_and_prevents_duplicates() -> None:
 
 
 async def test_register_blocked_when_public_signup_disabled() -> None:
+    assert Settings.model_fields["allow_public_signup"].default is False
     db = InMemoryAsyncSession()
     client, _ = _make_auth_app(db, allow_public_signup=False)
     async with client:

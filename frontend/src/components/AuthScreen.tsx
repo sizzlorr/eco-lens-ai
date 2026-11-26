@@ -4,8 +4,7 @@ import { ApiError } from "../api/client";
 import { useAuth } from "../context/useAuth";
 
 export function AuthScreen() {
-  const { signIn, signUp } = useAuth();
-  const [mode, setMode] = useState<"login" | "register">("login");
+  const { signIn } = useAuth();
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -16,11 +15,7 @@ export function AuthScreen() {
     setError(null);
     setSubmitting(true);
     try {
-      if (mode === "login") {
-        await signIn(email.trim(), password);
-      } else {
-        await signUp(email.trim(), password);
-      }
+      await signIn(email.trim(), password);
     } catch (err) {
       if (err instanceof ApiError) {
         setError(err.message);
@@ -47,37 +42,6 @@ export function AuthScreen() {
               Apple Product Environmental Reports &amp; LCA Intelligence
             </p>
           </div>
-        </div>
-
-        <div className="mb-5 grid grid-cols-2 rounded-full bg-slate-200/60 p-1 text-xs font-medium">
-          <button
-            type="button"
-            onClick={() => {
-              setMode("login");
-              setError(null);
-            }}
-            className={`rounded-full py-1.5 transition ${
-              mode === "login"
-                ? "bg-white text-[var(--text-primary)] shadow-sm"
-                : "text-[var(--text-secondary)]"
-            }`}
-          >
-            Sign In
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode("register");
-              setError(null);
-            }}
-            className={`rounded-full py-1.5 transition ${
-              mode === "register"
-                ? "bg-white text-[var(--text-primary)] shadow-sm"
-                : "text-[var(--text-secondary)]"
-            }`}
-          >
-            Create Account
-          </button>
         </div>
 
         <form onSubmit={handleSubmit} className="space-y-4">
@@ -114,11 +78,11 @@ export function AuthScreen() {
               <input
                 type="password"
                 required
-                minLength={mode === "register" ? 10 : 1}
-                autoComplete={mode === "login" ? "current-password" : "new-password"}
+                minLength={1}
+                autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder={mode === "register" ? "At least 10 characters" : "••••••••••••"}
+                placeholder="••••••••••••"
                 className="w-full rounded-2xl border border-slate-200/80 bg-white/90 py-2 pl-10 pr-3 text-sm text-[var(--text-primary)] outline-none focus:border-[var(--accent-active)] focus:ring-2 focus:ring-[var(--accent-active)]/20"
               />
             </div>
@@ -138,11 +102,7 @@ export function AuthScreen() {
             disabled={submitting}
             className="w-full rounded-2xl bg-[var(--accent-eco)] py-2.5 text-sm font-semibold text-white shadow-sm transition hover:brightness-105 disabled:opacity-60"
           >
-            {submitting
-              ? "Please wait..."
-              : mode === "login"
-                ? "Sign In"
-                : "Create Account"}
+            {submitting ? "Please wait..." : "Sign In"}
           </button>
         </form>
       </section>

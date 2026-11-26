@@ -72,7 +72,7 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 15
     refresh_token_expire_days: int = 7
     cookie_secure: bool = False
-    allow_public_signup: bool = True
+    allow_public_signup: bool = False
     ip_hash_salt: str = "dev-insecure-ip-hash-salt-change-me"
 
     # Dev Seed Accounts
