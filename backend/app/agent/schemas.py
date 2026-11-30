@@ -14,7 +14,18 @@ IntentType = Literal[
     "out_of_scope",
 ]
 
-MetricFocus = Literal["total_co2e", "lifecycle", "recycled", "packaging", "general"]
+MetricFocus = Literal[
+    "total_co2e",
+    "lifecycle",
+    "production",
+    "transport",
+    "use",
+    "end_of_life",
+    "recycled",
+    "packaging",
+    "general",
+]
+StorageSelection = Literal["all", "max", "min"]
 
 
 class MetadataFilters(BaseModel):
@@ -24,6 +35,7 @@ class MetadataFilters(BaseModel):
     release_years: list[int] = Field(default_factory=list)
     storage_gb: int | None = Field(default=None, ge=1)
     metric_focus: MetricFocus = "general"
+    storage_selection: StorageSelection = "all"
 
 
 class IntentClassification(BaseModel):

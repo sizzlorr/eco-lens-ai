@@ -35,7 +35,9 @@ from app.agent.schemas import (
     IntentClassification,
     LcaFilterParams,
     MetadataFilters,
+    MetricFocus,
     RelevanceGrade,
+    StorageSelection,
 )
 from app.agent.ssrf import SsrfBlockedError
 from app.agent.state import AgentState
@@ -173,6 +175,57 @@ _ENERGY_CONTEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _STORAGE_TIER_RE = re.compile(r"\b(?:(64|128|256|512)\s*gb|([12])\s*tb)\b", re.IGNORECASE)
+_MAX_STORAGE_RE = re.compile(
+    r"\b(?:biggest|largest|highest|max(?:imum)?|top)\b.{0,40}\b"
+    r"(?:storage|capacity|capacities|tier|tiers|configuration|configurations|model|models)\b"
+    r"|\b(?:storage|capacity|capacities|tier|tiers)\b.{0,30}\b"
+    r"(?:biggest|largest|highest|max(?:imum)?)\b",
+    re.IGNORECASE,
+)
+_MIN_STORAGE_RE = re.compile(
+    r"\b(?:smallest|lowest|min(?:imum)?|base(?:line)?|entry)\b.{0,40}\b"
+    r"(?:storage|capacity|capacities|tier|tiers|configuration|configurations|model|models)\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_metric_focus(user_input: str, llm_focus: MetricFocus) -> MetricFocus:
+    """Ensure explicit lifecycle-phase, transport, or packaging requests drive chart focus."""
+    lowered = user_input.lower()
+    if any(term in lowered for term in ("lifecycle", "life cycle", "breakdown", "phases")):
+        return "lifecycle"
+    if re.search(r"\b(?:transport(?:ation)?|shipping)\b", lowered):
+        return "transport"
+    if re.search(r"\bend[- ]of[- ]life\b", lowered):
+        return "end_of_life"
+    if re.search(r"\b(?:packaging|fiber[- ]based)\b", lowered):
+        return "packaging"
+    if re.search(
+        r"\b(?:recycled\s+materials?|recycled\s+content|cobalt|lithium|rare\s+earths?)\b",
+        lowered,
+    ):
+        return "recycled"
+    if re.search(
+        r"\bproduction\s+(?:emissions?|carbon|footprint|materials?|electricity)\b",
+        lowered,
+    ):
+        return "production"
+    if re.search(
+        r"\buse[- ]phase\s+(?:emissions?|charging|electricity)\b"
+        r"|\belectricity\s+for\s+charging\b",
+        lowered,
+    ):
+        return "use"
+    return llm_focus
+
+
+def _infer_storage_selection(user_input: str, llm_selection: StorageSelection) -> StorageSelection:
+    """Detect per-model max/min storage selection requests deterministically."""
+    if _MAX_STORAGE_RE.search(user_input):
+        return "max"
+    if _MIN_STORAGE_RE.search(user_input):
+        return "min"
+    return llm_selection
 
 
 def _detect_eu_energy_country(user_input: str) -> str | None:
@@ -287,6 +340,10 @@ def build_agent_graph(
             "and put the requested model name in filters.model_names)\n"
             "When comparing multiple models with different storage capacities (e.g. 512GB vs "
             "256GB), leave filters.storage_gb null so both models' tiers are retrieved. "
+            "Set filters.metric_focus strictly to match the asked metric ('total_co2e', "
+            "'lifecycle', 'production', 'transport', 'use', 'end_of_life', 'recycled', "
+            "'packaging', or 'general') and set filters.storage_selection to 'max' for "
+            "biggest/largest storage per model, 'min' for smallest/base, or 'all'. "
             "When rewriting a short follow-up (such as '256' after a storage clarification), "
             "preserve the model AND any country/region from Previously active entities or Recent "
             "messages. "
@@ -358,8 +415,18 @@ def build_agent_graph(
                 if resolved_intent in {"single_model_rag", "cross_model_chart"}:
                     resolved_intent = "hybrid"
 
-        filter_update: dict[str, Any] = {"model_names": valid_models}
-        if len(valid_models) >= 2 and _has_multiple_storage_tiers(user_input):
+        inferred_focus = _infer_metric_focus(user_input, result.filters.metric_focus)
+        inferred_storage_sel = _infer_storage_selection(
+            user_input, result.filters.storage_selection
+        )
+        filter_update: dict[str, Any] = {
+            "model_names": valid_models,
+            "metric_focus": inferred_focus,
+            "storage_selection": inferred_storage_sel,
+        }
+        if inferred_storage_sel != "all" or (
+            len(valid_models) >= 2 and _has_multiple_storage_tiers(user_input)
+        ):
             filter_update["storage_gb"] = None
 
         filters_dict = result.filters.model_copy(update=filter_update).model_dump()
@@ -380,6 +447,8 @@ def build_agent_graph(
             "intent": updates["intent"],
             "rewritten_query": updates["rewritten_query"],
             "models": valid_models,
+            "metric_focus": inferred_focus,
+            "storage_selection": inferred_storage_sel,
             "needs_chart": updates["needs_chart"],
             "needs_external_tool": updates["needs_external_tool"],
         }
@@ -409,7 +478,17 @@ def build_agent_graph(
         lca_rows: list[dict[str, Any]] = []
         if (
             state.get("needs_chart")
-            or filters.metric_focus in {"total_co2e", "lifecycle", "recycled", "packaging"}
+            or filters.metric_focus
+            in {
+                "total_co2e",
+                "lifecycle",
+                "production",
+                "transport",
+                "use",
+                "end_of_life",
+                "recycled",
+                "packaging",
+            }
             or bool(filters.model_names)
         ):
             lca_rows = await deps.retriever.query_lca_metrics(
@@ -614,13 +693,24 @@ def build_agent_graph(
 
         filters = MetadataFilters.model_validate(state.get("metadata_filters") or {})
         lca_rows = state.get("lca_rows") or []
-        spec = build_chart_spec_from_lca(lca_rows, metric_focus=filters.metric_focus)
+        spec = build_chart_spec_from_lca(
+            lca_rows,
+            metric_focus=filters.metric_focus,
+            storage_selection=filters.storage_selection,
+        )
         spec_dict = spec.model_dump() if spec is not None else None
         if spec_dict is not None:
             _emit("chart_spec", spec_dict)
 
         latency_ms = round((time.perf_counter_ns() - start_ns) / 1_000_000, 2)
-        _emit("state_diff", {"node": node_name, "diff": {"has_chart": spec_dict is not None}})
+        chart_diff: dict[str, Any] = {
+            "has_chart": spec_dict is not None,
+            "metric_focus": filters.metric_focus,
+            "storage_selection": filters.storage_selection,
+        }
+        if spec_dict is None and state.get("needs_chart"):
+            chart_diff["omitted_reason"] = "requested_metric_unavailable"
+        _emit("state_diff", {"node": node_name, "diff": chart_diff})
         _emit("node_completed", {"node": node_name, "latency_ms": latency_ms})
         return {"chart_spec": spec_dict}
 
@@ -698,6 +788,7 @@ def build_agent_graph(
         tools_context = "\n\n".join(str(t.get("content", "")) for t in budgeted_tools)
         degraded = state.get("degraded_notice")
         chart_spec = state.get("chart_spec")
+        gen_filters = MetadataFilters.model_validate(state.get("metadata_filters") or {})
 
         chart_instruction = (
             " An interactive visual chart is already rendered below your message in the UI. "
@@ -734,6 +825,15 @@ def build_agent_graph(
                 "Attached UI chart (already rendered visually—do not draw a text/ASCII chart): "
                 f"{chart_spec.get('title')} ({chart_spec.get('chart_type')}, "
                 f"unit: {chart_spec.get('unit')})."
+            )
+        elif state.get("needs_chart"):
+            prompt_parts.append(
+                "Note: No visual chart was rendered because the specifically requested metric "
+                f"({gen_filters.metric_focus}) for storage_selection="
+                f"{gen_filters.storage_selection} is not published in the structured LCA data "
+                "for those configuration(s). Do NOT state that a chart is rendered above or below; "
+                "explain clearly why that sub-metric is unavailable for those configurations and, "
+                "when applicable, mention which baseline configurations do publish it."
             )
         if tools_context:
             prompt_parts.append(f"External live tool context:\n{tools_context}")

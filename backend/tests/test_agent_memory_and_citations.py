@@ -10,7 +10,7 @@ from google.genai import errors as genai_errors
 
 from app.agent.chart_builder import build_chart_spec_from_lca
 from app.agent.citations import align_and_filter_citations, build_numbered_source_context
-from app.agent.graph import _SummaryOutput
+from app.agent.graph import _infer_metric_focus, _infer_storage_selection, _SummaryOutput
 from app.agent.guardrails import (
     detect_prompt_injection,
     validate_chat_input,
@@ -159,6 +159,72 @@ def test_chart_builder_variants() -> None:
 
     recycled_spec = build_chart_spec_from_lca(rows, metric_focus="recycled")
     assert recycled_spec is not None and recycled_spec.chart_type == "grouped_bar"
+
+
+def test_chart_builder_single_phase_transport_and_storage_selection() -> None:
+    rows = [
+        {
+            "model_name": "iPhone 17",
+            "storage_gb": 256,
+            "total_co2e_kg": 55.0,
+            "transport_pct": 4.0,
+            "transport_co2e_kg": None,
+        },
+        {
+            "model_name": "iPhone 17",
+            "storage_gb": 1024,
+            "total_co2e_kg": 72.0,
+            "transport_pct": None,
+            "transport_co2e_kg": None,
+        },
+        {
+            "model_name": "iPhone 18 Pro",
+            "storage_gb": 256,
+            "total_co2e_kg": 58.0,
+            "transport_pct": None,
+            "transport_co2e_kg": 3.0,
+        },
+        {
+            "model_name": "iPhone 18 Pro",
+            "storage_gb": 1024,
+            "total_co2e_kg": 75.0,
+            "transport_pct": None,
+            "transport_co2e_kg": None,
+        },
+    ]
+
+    # When max-storage tiers have no published transport metric, return None (no total fallback).
+    assert (
+        build_chart_spec_from_lca(rows, metric_focus="transport", storage_selection="max") is None
+    )
+
+    # Max storage for total CO2e picks only the largest capacity per model.
+    max_total = build_chart_spec_from_lca(rows, metric_focus="total_co2e", storage_selection="max")
+    assert max_total is not None
+    assert max_total.title == "iPhone Total Carbon Footprint Comparison (Max Storage)"
+    assert max_total.labels == ["iPhone 17 (1024GB)", "iPhone 18 Pro (1024GB)"]
+    assert max_total.datasets[0].data == [72.0, 75.0]
+
+    # Transport over all rows plots only configurations that have transport data in unified kg CO2e.
+    transport_all = build_chart_spec_from_lca(
+        rows, metric_focus="transport", storage_selection="all"
+    )
+    assert transport_all is not None
+    assert transport_all.title == "iPhone Transportation Emissions Comparison"
+    assert transport_all.unit == "kg CO2e"
+    assert transport_all.labels == ["iPhone 17 (256GB)", "iPhone 18 Pro (256GB)"]
+    assert transport_all.datasets[0].data == [2.2, 3.0]
+
+    # Packaging should also return None instead of falling back to Total Carbon Footprint.
+    assert build_chart_spec_from_lca(rows, metric_focus="packaging") is None
+
+    prompt = (
+        "build graph based on transportation emissions for the biggest storage capacity "
+        "for every iphone model"
+    )
+    assert _infer_metric_focus(prompt, "total_co2e") == "transport"
+    assert _infer_storage_selection(prompt, "all") == "max"
+    assert _infer_storage_selection("compare base storage tiers", "all") == "min"
 
 
 def test_guardrails_and_delimiters() -> None:
